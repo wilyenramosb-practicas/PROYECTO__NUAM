@@ -10,3 +10,8 @@ __pycache__/
 
 # Configuración específica de VS Code
 .vscode/
+
+node_modules/
+frontend/node_modules/
+dist/
+frontend/dist/

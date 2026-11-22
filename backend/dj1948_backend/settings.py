@@ -38,10 +38,12 @@ INSTALLED_APPS = [
     'django.contrib.messages',
     'django.contrib.staticfiles',
     'tributario',
-    'rest_framework'
+    'rest_framework',
+    'corsheaders'
 ]
 
 MIDDLEWARE = [
+    'corsheaders.middleware.CorsMiddleware',
     'django.middleware.security.SecurityMiddleware',
     'django.contrib.sessions.middleware.SessionMiddleware',
     'django.middleware.common.CommonMiddleware',
@@ -122,19 +124,31 @@ MAILERS = {
 }
 DEFAULT_AUTO_FIELD = 'django.db.models.BigAutoField'
 from mongoengine import connect
+import os
 
-# Conexión nativa a MongoDB
-connect(
-    db='dj1948_tributario_db',
-    host='localhost',
-    port=27017
-)
+# Conexión nativa a MongoDB (usa MONGO_URI de Docker si existe, o cae a localhost en local)
+mongo_uri = os.environ.get("MONGO_URI")
+
+if mongo_uri:
+    connect(db="dj1948_tributario_db", host=mongo_uri)
+else:
+    connect(
+        db="dj1948_tributario_db",
+        host="localhost",
+        port=27017,
+    )
 
 REST_FRAMEWORK = {
     'DEFAULT_AUTHENTICATION_CLASSES': [
-        'rest_framework.authentication.TokenAuthentication',
+        'rest_framework.authentication.SessionAuthentication',
+        # Elimina o comenta 'rest_framework.authentication.TokenAuthentication' de aquí si lo tienes listado
     ],
     'DEFAULT_PERMISSION_CLASSES': [
-        'rest_framework.permissions.IsAuthenticated',
-    ],
+        'rest_framework.permissions.AllowAny',
+    ]
 }
+
+CORS_ALLOWED_ORIGINS = [
+    "http://localhost:5173",
+    "http://127.0.0.1:5173",
+]

@@ -1,22 +1,18 @@
-"""
-URL configuration for dj1948_backend project.
-
-The `urlpatterns` list routes URLs to views. For more information please see:
-    https://docs.djangoproject.com/en/6.1/topics/http/urls/
-Examples:
-Function views
-    1. Add an import:  from my_app import views
-    2. Add a URL to urlpatterns:  path('', views.home, name='home')
-Class-based views
-    1. Add an import:  from other_app.views import Home
-    2. Add a URL to urlpatterns:  path('', Home.as_view(), name='home')
-Including another URLconf
-    1. Import the include() function: from django.urls import include, path
-    2. Add a URL to urlpatterns:  path('blog/', include('blog.urls'))
-"""
 from django.contrib import admin
 from django.urls import path
+from tributario.views import (
+    LoginApiView, 
+    RegistrarUsuarioApiView, 
+    AdminUserDetailView,
+    CalificacionApiView,
+    DetalleCalificacionApiView
+)
 
 urlpatterns = [
     path('admin/', admin.site.urls),
+    path('api/login/', LoginApiView.as_view(), name='api_login'),
+    path('api/usuarios/', RegistrarUsuarioApiView.as_view(), name='api_usuarios'),
+    path('api/usuarios/<str:pk>/', AdminUserDetailView.as_view(), name='api_usuario_detalle'), # <--- Asegúrate de que sea <str:pk>
+    path('api/calificaciones/', CalificacionApiView.as_view(), name='api_calificaciones'),
+    path('api/calificaciones/<str:id>/', DetalleCalificacionApiView.as_view(), name='api_calificacion_detalle')
 ]

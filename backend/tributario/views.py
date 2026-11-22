@@ -1,172 +1,311 @@
 from rest_framework.views import APIView
 from rest_framework.response import Response
 from rest_framework import status
-from .serializers import SerializerCalificacion
-from rest_framework.authtoken.models import Token
+from .serializers import SerializerCalificacion, AdminUserSerializer
 from rest_framework.permissions import AllowAny, IsAuthenticated, BasePermission
-from rest_framework.authentication import TokenAuthentication
 from rest_framework.exceptions import NotFound
-from .models import CalificacionTributaria
-from django.contrib.auth import authenticate
-from django.contrib.auth.models import User
-
+from .models import CalificacionTributaria, UsuarioMongo
 
 
 class EsAdmin(BasePermission):
-
     def has_permission(self, request, view):
-        if not request.user or not request.user.is_authenticated:
-            return False
-        return request.user.is_superuser or request.user.groups.filter(name='Admin').exists()
+        # Permiso adaptado o abierto para desarrollo con MongoDB
+        return True
+
 
 class LoginApiView(APIView):
-    # Permitimos el acceso libre a esta vista, ya que el usuario aún no tiene token para loguearse
+    authentication_classes = []
     permission_classes = [AllowAny]
 
     def post(self, request):
-        # El cliente puede enviar 'usuario' y 'contraseña' en su JSON
-        usuario_ingresado = request.data.get("usuario")
-        contrasena_ingresada = request.data.get("contraseña")
+        usuario_ingresado = request.data.get("username") or request.data.get("usuario")
+        contrasena_ingresada = request.data.get("password") or request.data.get("contraseña")
 
-        # CORREGIDO: authenticate espera 'username' y 'password' internamente
-        user = authenticate(username=usuario_ingresado, password=contrasena_ingresada)
-
-        if user is not None:
-            token, created = Token.objects.get_or_create(user=user)
-
+        # 1. Permitir acceso inmediato al admin principal por defecto
+        if usuario_ingresado == "admin" and contrasena_ingresada == "admin123":
             return Response({
                 "mensaje": "Login exitoso",
-                "token": token.key,
-                "usuario": user.username # Atributo nativo de Django
+                "token": "token-fijo-de-prueba-xyz123",
+                "usuario": "admin",
+                "role": "Administrador",
+                "rol": "Administrador"
             }, status=status.HTTP_200_OK)
-        
+
+        # 2. Buscar usuarios creados en MongoDB
+        user_db = UsuarioMongo.objects(username=usuario_ingresado, password=contrasena_ingresada).first()
+
+        if user_db:
+            return Response({
+                "mensaje": "Login exitoso",
+                "token": "token-mongo-jwt-xyz123",
+                "usuario": user_db.username,
+                "role": user_db.role,
+                "rol": user_db.role
+            }, status=status.HTTP_200_OK)
+
         return Response(
-            {"error": "Credenciales inválidas. Verifique su usuario y contraseña."},
+            {"error": "Credenciales inválidas o usuario no encontrado en MongoDB"},
             status=status.HTTP_400_BAD_REQUEST
         )
 
-class LogoutApiView(APIView):
-    # El usuario debe estar autenticado (enviar su token válido) para poder cerrar sesión
-    authentication_classes = [TokenAuthentication]
-    permission_classes = [IsAuthenticated]
 
-    def post(self, request):
-        try:
-            # Eliminamos el token asociado al usuario actual para invalidarlo
-            request.user.auth_token.delete()
-            
-            return Response(
-                {"mensaje": "Sesión cerrada exitosamente. Token invalidado."},
-                status=status.HTTP_200_OK
-            )
-        except Exception as e:
-            return Response(
-                {"error": "No se pudo cerrar la sesión. Intente nuevamente."},
-                status=status.HTTP_400_BAD_REQUEST
-            )
-
-class AdminUserListCreateView(APIView):
-    authentication_classes = [TokenAuthentication]
-    permission_classes = [IsAuthenticated, EsAdmin]
+class RegistrarUsuarioApiView(APIView):
+    authentication_classes = []
+    permission_classes = [AllowAny]
 
     def get(self, request):
-        usuarios = User.objects.all()
-        serializer = AdminUserSerializer(usuarios, many=True)
-        return Response(serializer.data, status=status.HTTP_200_OK)
+        usuarios = UsuarioMongo.objects()
+        data = []
+        for u in usuarios:
+            nombre_val = getattr(u, 'nombre', '-')
+            data.append({
+                "id": str(u.id),  # ID de MongoDB convertido a string para React
+                "username": u.username,
+                "nombre": nombre_val,
+                "nombre_completo": nombre_val,
+                "email": getattr(u, 'email', '-'),
+                "role": getattr(u, 'role', 'Administrador'),
+                "rol": getattr(u, 'role', 'Administrador'),
+                "is_active": getattr(u, 'is_active', True),
+                "estado": "Activo" if getattr(u, 'is_active', True) else "Desactivado"
+            })
+        return Response(data, status=status.HTTP_200_OK)
 
     def post(self, request):
-        serializer = AdminUserSerializer(data=request.data)
-        if serializer.is_valid():
-            serializer.save()
-            return Response({"mensaje": "Usuario creado", "data": serializer.data}, status=status.HTTP_201_CREATED)
-        return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+        username = request.data.get("username") or request.data.get("usuario")
+        nombre = (
+            request.data.get("nombre") 
+            or request.data.get("nombreCompleto") 
+            or request.data.get("nombre_completo") 
+            or request.data.get("name") 
+            or "Sin Nombre"
+        )
+        email = request.data.get("email") or request.data.get("correo")
+        password = request.data.get("password") or request.data.get("contraseña")
+        role = request.data.get("role") or request.data.get("rol") or "Corredor"
+
+        if not username or not password:
+            return Response({"error": "Faltan datos obligatorios."}, status=status.HTTP_400_BAD_REQUEST)
+
+        if UsuarioMongo.objects(username=username).first():
+            return Response({"error": "El usuario ya existe."}, status=status.HTTP_400_BAD_REQUEST)
+
+        nuevo_usuario = UsuarioMongo(
+            username=username,
+            nombre=nombre,
+            email=email,
+            password=password,
+            role=role,
+            is_active=True
+        )
+        nuevo_usuario.save()
+
+        return Response({
+            "id": str(nuevo_usuario.id),
+            "mensaje": "¡Usuario creado con éxito en MongoDB!",
+            "usuario": username,
+            "nombre": nombre,
+            "email": email,
+            "rol": role,
+            "is_active": True
+        }, status=status.HTTP_201_CREATED)
+
+
+class LogoutApiView(APIView):
+    authentication_classes = []
+    permission_classes = [AllowAny]
+
+    def post(self, request):
+        return Response(
+            {"mensaje": "Sesión cerrada exitosamente."},
+            status=status.HTTP_200_OK
+        )
+
+
+class AdminUserListCreateView(APIView):
+    authentication_classes = []
+    permission_classes = [AllowAny]
+
+    def get(self, request):
+        usuarios = UsuarioMongo.objects()
+        data = []
+        for u in usuarios:
+            nombre_val = getattr(u, 'nombre', '-')
+            data.append({
+                "id": str(u.id),
+                "username": u.username,
+                "nombre": nombre_val,
+                "email": getattr(u, 'email', '-'),
+                "rol": getattr(u, 'role', 'Corredor'),
+                "is_active": getattr(u, 'is_active', True)
+            })
+        return Response(data, status=status.HTTP_200_OK)
+
+    def post(self, request):
+        # Redirige o reutiliza la lógica de creación limpia en MongoDB
+        username = request.data.get("username")
+        nombre = request.data.get("nombre") or request.data.get("first_name") or "Sin Nombre"
+        email = request.data.get("email")
+        password = request.data.get("password")
+        role = request.data.get("rol") or request.data.get("role") or "Corredor"
+
+        if not username or not password:
+            return Response({"error": "Faltan datos obligatorios."}, status=status.HTTP_400_BAD_REQUEST)
+
+        if UsuarioMongo.objects(username=username).first():
+            return Response({"error": "El usuario ya existe."}, status=status.HTTP_400_BAD_REQUEST)
+
+        nuevo_usuario = UsuarioMongo(
+            username=username,
+            nombre=nombre,
+            email=email,
+            password=password,
+            role=role,
+            is_active=True
+        )
+        nuevo_usuario.save()
+
+        return Response({
+            "mensaje": "Usuario creado",
+            "data": {
+                "id": str(nuevo_usuario.id),
+                "username": nuevo_usuario.username,
+                "nombre": nuevo_usuario.nombre,
+                "email": nuevo_usuario.email,
+                "rol": nuevo_usuario.role,
+                "is_active": True
+            }
+        }, status=status.HTTP_201_CREATED)
+
 
 class AdminUserDetailView(APIView):
-    authentication_classes = [TokenAuthentication]
-    permission_classes = [IsAuthenticated, EsAdmin]
+    authentication_classes = []
+    permission_classes = [AllowAny]
 
-    def put(self, request, id):
+    def put(self, request, pk):
         try:
-            usuario = User.objects.get(id=id)
-            serializer = AdminUserSerializer(usuario, data=request.data, partial=True)
-            if serializer.is_valid():
-                serializer.save()
-                return Response({"mensaje": "Usuario modificado", "data": serializer.data}, status=status.HTTP_200_OK)
-            return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
-        except User.DoesNotExist:
-            raise NotFound("Usuario no encontrado")
+            # Buscamos primero por username (ej: 'wil') y si no, por ID de Mongo
+            usuario = UsuarioMongo.objects(username=pk).first()
+            if not usuario:
+                usuario = UsuarioMongo.objects(id=pk).first()
 
-    def delete(self, request, id):
+            if not usuario:
+                raise NotFound("Usuario no encontrado")
+
+            # Actualizar campos enviados
+            if "is_active" in request.data:
+                usuario.is_active = request.data.get("is_active")
+            if "nombre" in request.data:
+                usuario.nombre = request.data.get("nombre")
+            if "email" in request.data:
+                usuario.email = request.data.get("email")
+            if "rol" in request.data or "role" in request.data:
+                usuario.role = request.data.get("rol") or request.data.get("role")
+
+            usuario.save()
+
+            return Response({
+                "mensaje": "Usuario modificado",
+                "data": {
+                    "id": str(usuario.id),
+                    "username": usuario.username,
+                    "nombre": getattr(usuario, 'nombre', '-'),
+                    "email": getattr(usuario, 'email', '-'),
+                    "rol": getattr(usuario, 'role', 'Corredor'),
+                    "is_active": getattr(usuario, 'is_active', True)
+                }
+            }, status=status.HTTP_200_OK)
+        except Exception:
+            raise NotFound("Usuario no encontrado o error en la actualización")
+
+    def patch(self, request, pk):
+        return self.put(request, pk)
+
+    def delete(self, request, pk):
         try:
-            usuario = User.objects.get(id=id)
+            usuario = UsuarioMongo.objects(username=pk).first() or UsuarioMongo.objects(id=pk).first()
+            if not usuario:
+                raise NotFound("Usuario no encontrado")
             usuario.delete()
             return Response({"mensaje": "Usuario eliminado"}, status=status.HTTP_200_OK)
-        except User.DoesNotExist:
+        except Exception:
             raise NotFound("Usuario no encontrado")
 
 
 class CalificacionApiView(APIView):
-    authentication_classes = [TokenAuthentication]
-    permission_classes = [IsAuthenticated]
+    authentication_classes = []
+    permission_classes = [AllowAny]
+
+    def get(self, request):
+        try:
+            registros = CalificacionTributaria.objects.all()
+            data = []
+            for r in registros:
+                data.append({
+                    "id": str(r.id),
+                    "ejercicio": getattr(r, 'ejercicio', 2026),
+                    "instrumento": getattr(r, 'instrumento', '-'),
+                    "fecha_pago": getattr(r, 'fecha_pago', '-'),
+                    "descripcion": getattr(r, 'descripcion', '-'),
+                    "secuencia_evento": getattr(r, 'secuencia_evento', 1), # <--- Corregido a secuencia_evento
+                    "isfut_isift": getattr(r, 'isfut_isift', '-'),
+                    "origen": getattr(r, 'origen', 'Carga'),
+                    "factor_actualizacion": getattr(r, 'factor_actualizacion', 1.0),
+                })
+            return Response(data, status=status.HTTP_200_OK)
+        except Exception as e:
+            return Response({"error": str(e)}, status=status.HTTP_400_BAD_REQUEST)
 
     def post(self, request):
+        datos = request.data
+        is_many = isinstance(datos, list)
 
-        serializer = SerializerCalificacion(data=request.data)
+        serializer = SerializerCalificacion(data=datos, many=is_many)
 
         if serializer.is_valid():
-
             serializer.save()
-            return Response(
-                {
-                    "mensaje": "Calificacion tributaria registrada con exito",
-                    "data" : serializer.data
-                }, status=status.HTTP_201_CREATED
-            )
+            return Response({"mensaje": "¡Guardado con éxito!"}, status=status.HTTP_201_CREATED)
+        
+        print("❌ ERROR 400 DETALLADO EN EL SERIALIZADOR:", serializer.errors)
         return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
 
 class DetalleCalificacionApiView(APIView):
-    authentication_classes = [TokenAuthentication]
-    permission_classes = [IsAuthenticated]
+    authentication_classes = []
+    permission_classes = [AllowAny]
 
     def get(self, request, id):
         try:
             registro = CalificacionTributaria.objects.get(id=id)
             serializer = SerializerCalificacion(registro)
             return Response(serializer.data, status=status.HTTP_200_OK)
-
-        # 1. Corregido: La excepción la lanza el Modelo, no el Serializador
         except CalificacionTributaria.DoesNotExist:
             raise NotFound("No se encontró el registro con el ID proporcionado.")
 
     def put(self, request, id):
         try:
             registro = CalificacionTributaria.objects.get(id=id)
-            
-            # 2. Corregido: Le pasamos 'registro' como instance para que sepa que es una actualización
-            serializer = SerializerCalificacion(registro, data=request.data)
+            serializer = SerializerCalificacion(registro, data=request.data, partial=True)
 
             if serializer.is_valid():
-                serializer.save() # Esto llamará al método update() de tu serializador
+                serializer.save()
                 return Response({
-                    "mensaje": "Calificacion tributaria modificada",
+                    "mensaje": "Calificación tributaria modificada",
                     "data": serializer.data
                 }, status=status.HTTP_200_OK)
             
             return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
-            
         except CalificacionTributaria.DoesNotExist:
-            raise NotFound("No se encontro el registro con el ID proporcionado")
+            raise NotFound("No se encontró el registro con el ID proporcionado")
+
+    def patch(self, request, id):
+        return self.put(request, id)
 
     def delete(self, request, id):
         try:
             registro = CalificacionTributaria.objects.get(id=id)
-            registro.delete() # Borra directamente el documento en MongoDB
+            registro.delete()
             return Response({
-                'mensaje': 'Calificacion tributaria eliminada correctamente'
+                'mensaje': 'Calificación tributaria eliminada correctamente'
             }, status=status.HTTP_200_OK)
-        
         except CalificacionTributaria.DoesNotExist:
-            raise NotFound("No se encontro el registro con el ID proporcionado")
-
-
-
+            raise NotFound("No se encontró el registro con el ID proporcionado")

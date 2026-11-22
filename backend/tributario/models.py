@@ -1,18 +1,28 @@
-from mongoengine import Document, StringField, IntField, DateTimeField, ReferenceField, datetime
-
+from mongoengine import Document, StringField, IntField, DateTimeField, ReferenceField, BooleanField, FloatField
+import datetime
 class CalificacionTributaria(Document):
-    ejercicio = IntField(required = True, help_text="Año o ejercicio tributario")
-    instrumento = StringField(required= True, max_length=100, help_text="Nombre o codigo de ingreso")
-    secuencia_evento = IntField(required= True, help_text="Numero de secuencia del evento")
+    # --- Triple Clave Única ---
+    ejercicio = IntField(required=True, help_text="Año o ejercicio tributario")
+    instrumento = StringField(required=True, max_length=100, help_text="Nombre o codigo de ingreso")
+    secuencia_evento = IntField(required=True, help_text="Numero de secuencia del evento")
+
+    # --- Campos adicionales de la plantilla de 29 columnas ---
+    fecha_pago = StringField(default="", help_text="Fecha de pago o distribución")
+    descripcion = StringField(default="", help_text="Descripción del evento")
+    isfut_isift = StringField(default="", help_text="Clasificación ISFUT o ISIFT")
+    origen = StringField(default="", help_text="Origen nacional o extranjero")
+    factor_actualizacion = FloatField(default=1.0, help_text="Factor de actualización monetaria")
+    fuente_ingreso = StringField(default="Carga Masiva CSV", help_text="Fuente de origen del registro")
 
     meta = {
-        'collection' : 'calificaciones_tributarias',
-        'indexes' : [
-            {'fields': ('ejercicio', 'instrumento', 'secuencia_evento'), 'unique':True}
-            ]
+        'collection': 'calificaciones_tributarias',
+        'indexes': [
+            {'fields': ('ejercicio', 'instrumento', 'secuencia_evento'), 'unique': True}
+        ]
     }
 
     def __str__(self):
+        return f"{self.instrumento} - {self.ejercicio} (Seq: {self.secuencia_evento})"
         return f"{self.instrumento} - {self.ejercicio} (Seq: {self.secuencia_evento})"
 
 class CargaArchivo(Document):
@@ -36,3 +46,14 @@ class RegistroLog(Document):
 
     def __str__(self):
         return f"[{self.tipo} {self.mensaje[:30]}]"
+
+class UsuarioMongo(Document):
+    username = StringField(required=True, unique=True)
+    nombre = StringField()
+    email = StringField()
+    password = StringField(required=True)
+    role = StringField(default="Corredor")
+    is_active = BooleanField(default=True)  # <-- ESTO ES CLAVE
+    fecha_creacion = DateTimeField(default=datetime.datetime.utcnow)
+
+    meta = {'collection': 'usuarios'}
