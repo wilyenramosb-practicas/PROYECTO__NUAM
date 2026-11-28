@@ -1,77 +1,160 @@
 import React, { useState } from 'react';
+import { createCalificacionApi } from '../services/api'; // <--- Importamos tu servicio oficial
 
-export default function CsvUploadModal({ isOpen, onClose, onDataLoaded }) {
-const [file, setFile] = useState(null);
+export default function CsvUploadModal({ isOpen, onClose, onProcessBulkUpload }) {
+  const [file, setFile] = useState(null);
+  const [previewData, setPreviewData] = useState([]);
+  const [loading, setLoading] = useState(false);
 
-if (!isOpen) return null;
+  if (!isOpen) return null;
 
-const handleFileChange = (e) => {
-    if (e.target.files && e.target.files[0]) {
-    setFile(e.target.files[0]);
-    }
-};
-
-const handleUpload = () => {
-    if (!file) return;
+  // Manejar la lectura del archivo CSV localmente
+  const handleFileChange = (e) => {
+    const selectedFile = e.target.files[0];
+    if (!selectedFile) return;
+    setFile(selectedFile);
 
     const reader = new FileReader();
-    reader.onload = (e) => {
-    const text = e.target.result;
-      // Transformar las líneas del CSV a objetos JSON
-    const lines = text.split('\n').filter((line) => line.trim() !== '');
-    const parsedData = lines.slice(1).map((line, index) => {
-        const [rut, categoria, monto, factor] = line.split(',');
-        return {
-        id: index + 1,
-        rut: rut ? rut.trim() : 'N/A',
-        categoria: categoria ? categoria.trim() : 'Sin Categoría',
-        monto: monto ? Number(monto.trim()) || 0 : 0,
-        factor: factor ? Number(factor.trim()) || 1.0 : 1.0,
-        };
-    });
-
-    onDataLoaded(parsedData);
-    onClose();
+    reader.onload = (event) => {
+      const text = event.target.result;
+      parseCsv(text);
     };
+    reader.readAsText(selectedFile);
+  };
 
-    reader.readAsText(file);
-};
+  // Parseador de CSV adaptable a comas (,) o punto y coma (;)
+  const parseCsv = (text) => {
+    const lines = text.split('\n').filter(line => line.trim() !== '');
+    if (lines.length === 0) return;
 
-return (
-    <div className="fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center z-50">
-    <div className="bg-white rounded-lg shadow-xl w-full max-w-md p-6">
-        <h3 className="text-xl font-bold text-gray-800 mb-4">Cargar Archivo CSV DJ1948</h3>
-        
-        <p className="text-sm text-gray-600 mb-4">
-        Selecciona un archivo `.csv` con las columnas: <br />
-        <code className="bg-gray-100 p-1 rounded text-xs">RUT, Categoria, Monto, Factor</code>
-        </p>
+    const headerLine = lines[0];
+    const delimiter = headerLine.includes(';') ? ';' : ',';
+    const headers = headerLine.split(delimiter).map(h => h.trim().toLowerCase().replace(/"/g, ''));
 
-        <input
-        type="file"
-        accept=".csv"
-        onChange={handleFileChange}
-        className="block w-full text-sm text-gray-500 file:mr-4 file:py-2 file:px-4 file:rounded-md file:border-0 file:text-sm file:font-semibold file:bg-blue-50 file:text-blue-700 hover:file:bg-blue-100 mb-6 cursor-pointer"
-        />
+    const parsedRows = [];
 
-        <div className="flex justify-end space-x-3">
-        <button
-            onClick={onClose}
-            className="px-4 py-2 bg-gray-200 text-gray-700 rounded-md hover:bg-gray-300 transition"
-        >
-            Cancelar
-        </button>
-        <button
-            onClick={handleUpload}
-            disabled={!file}
-            className={`px-4 py-2 text-white rounded-md transition ${
-            file ? 'bg-blue-600 hover:bg-blue-700' : 'bg-blue-300 cursor-not-allowed'
-            }`}
-        >
-            Procesar CSV
-        </button>
+    for (let i = 1; i < lines.length; i++) {
+      const currentLine = lines[i].split(delimiter).map(val => val.trim().replace(/"/g, ''));
+      if (currentLine.length < headers.length) continue;
+
+      let rowObj = {};
+      headers.forEach((header, index) => {
+        rowObj[header] = currentLine[index];
+      });
+
+      // Mapeo adaptado exactamente a los campos del Backend
+      parsedRows.push({
+        ejercicio: parseInt(rowObj['ejercicio'] || rowObj['ano'] || 2026, 10),
+        instrumento: (rowObj['instrumento'] || rowObj['codigo'] || 'sin_instrumento').toLowerCase(),
+        secuencia_evento: parseInt(rowObj['secuencia_evento'] || rowObj['secuencia'] || 1, 10),
+        fecha_pago: rowObj['fecha_pago'] || rowObj['fecha'] || "",
+        descripcion: rowObj['descripcion'] || "",
+        isfut_isift: rowObj['isfut_isift'] || rowObj['isfut'] || "",
+        origen: rowObj['origen'] || "Nacional",
+        factor_actualizacion: parseFloat(rowObj['factor_actualizacion'] || rowObj['factor'] || 1.0)
+      });
+    }
+
+    setPreviewData(parsedRows);
+  };
+
+  // Enviar los datos procesados usando tu servicio centralizado
+  const handleSubmit = async () => {
+    if (previewData.length === 0) {
+      alert("No hay datos válidos para procesar en el archivo.");
+      return;
+    }
+
+    setLoading(true);
+    try {
+      // 1. Guardar el lote en el backend (soporta listas con many=True)
+      await createCalificacionApi(previewData);
+    } catch (error) {
+      console.error("Error al ingestar el lote:", error);
+      alert("Error al conectar con el servidor. Revisa que Django esté encendido.");
+      setLoading(false);
+      return;
+    }
+
+    // 2. El lote ya se guardó correctamente en el backend
+    alert("¡Carga masiva procesada e integrada correctamente!");
+
+    try {
+      if (typeof onProcessBulkUpload === 'function') {
+        await onProcessBulkUpload(previewData);
+      }
+    } catch (callbackError) {
+      console.error("Error al actualizar la vista tras la carga masiva:", callbackError);
+    } finally {
+      setFile(null);
+      setPreviewData([]);
+      setLoading(false);
+      onClose();
+    }
+  };
+
+  return (
+    <div className="modal show d-block" style={{ backgroundColor: 'rgba(0,0,0,0.5)' }}>
+      <div className="modal-dialog modal-lg">
+        <div className="modal-content">
+          <div className="modal-header">
+            <h5 className="modal-title">Carga Masiva de Calificaciones Tributarias (CSV)</h5>
+            <button type="button" className="btn-close" onClick={onClose}></button>
+          </div>
+          
+          <div className="modal-body">
+            <div className="mb-3">
+              <label className="form-label fw-bold">Selecciona tu archivo CSV:</label>
+              <input type="file" className="form-control" accept=".csv" onChange={handleFileChange} />
+            </div>
+
+            {previewData.length > 0 && (
+              <div className="alert alert-success">
+                Se han leído <strong>{previewData.length}</strong> registros listos para cargar.
+              </div>
+            )}
+
+            {previewData.length > 0 && (
+              <div className="table-responsive" style={{ maxHeight: '250px', overflowY: 'auto' }}>
+                <table className="table table-sm table-bordered">
+                  <thead className="table-light">
+                    <tr>
+                      <th>Ejercicio</th>
+                      <th>Instrumento</th>
+                      <th>Secuencia</th>
+                      <th>Fecha Pago</th>
+                      <th>Factor</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {previewData.slice(0, 5).map((row, idx) => (
+                      <tr key={idx}>
+                        <td>{row.ejercicio}</td>
+                        <td>{row.instrumento}</td>
+                        <td>{row.secuencia_evento}</td>
+                        <td>{row.fecha_pago}</td>
+                        <td>{row.factor_actualizacion}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+
+          <div className="modal-footer">
+            <button type="button" className="btn btn-secondary" onClick={onClose}>Cancelar</button>
+            <button 
+              type="button" 
+              className="btn btn-primary" 
+              onClick={handleSubmit} 
+              disabled={loading || previewData.length === 0}
+            >
+              {loading ? "Procesando..." : "Confirmar e Ingestar Lote"}
+            </button>
+          </div>
         </div>
+      </div>
     </div>
-    </div>
-);
+  );
 }
