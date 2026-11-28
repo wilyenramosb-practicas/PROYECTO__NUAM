@@ -99,7 +99,7 @@ AUTH_PASSWORD_VALIDATORS = [
 # Internationalization
 # https://docs.djangoproject.com/en/6.1/topics/i18n/
 
-LANGUAGE_CODE = 'en-us'
+LANGUAGE_CODE = 'es'
 
 TIME_ZONE = 'UTC'
 
@@ -130,10 +130,10 @@ import os
 mongo_uri = os.environ.get("MONGO_URI")
 
 if mongo_uri:
-    connect(db="dj1948_tributario_db", host=mongo_uri)
+    connect(host=mongo_uri)
 else:
     connect(
-        db="dj1948_tributario_db",
+        db="nuam_dj1948",
         host="localhost",
         port=27017,
     )

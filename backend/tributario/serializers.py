@@ -1,6 +1,8 @@
+import re
 from rest_framework import serializers
-from .models import CalificacionTributaria
-from django.contrib.auth.models import User
+from .models import CalificacionTributaria, UsuarioMongo
+
+
 class SerializerCalificacion(serializers.Serializer):
     ejercicio = serializers.IntegerField(required=True, help_text="Año o ejercicio tributario")
     instrumento = serializers.CharField(required=True, max_length=100, help_text="Nombre o codigo de ingreso")
@@ -95,50 +97,51 @@ class SerializerCalificacion(serializers.Serializer):
         instance.save()
         return instance
 
-class AdminUserSerializer(serializers.ModelSerializer):
-    password = serializers.CharField(write_only=True, required=False, allow_blank=True)
+import re
+from rest_framework import serializers
+from .models import UsuarioMongo
 
-    class Meta:
-        model = User
-        fields = ['id', 'username', 'email', 'is_active', 'password', 'groups']
+
+class AdminUserSerializer(serializers.Serializer):
+    username = serializers.CharField(required=True, min_length=3, max_length=20)
+    nombre = serializers.CharField(required=True, min_length=3, max_length=60)
+    email = serializers.EmailField(required=True)
+    password = serializers.CharField(required=True, min_length=6, max_length=128, write_only=True)
+    role = serializers.CharField(required=False, default="Corredor")
+    is_active = serializers.BooleanField(required=False, default=True)
+
+    def validate_username(self, value):
+        limpio = value.strip()
+        if not limpio:
+            raise serializers.ValidationError("El nombre de usuario es obligatorio.")
+        if limpio.isdigit():
+            raise serializers.ValidationError("El nombre de usuario no puede contener solo números.")
+        if UsuarioMongo.objects(username=limpio).first():
+            raise serializers.ValidationError("Ese nombre de usuario ya existe.")
+        return limpio
+
+    def validate_nombre(self, value):
+        limpio = value.strip()
+        if not limpio:
+            raise serializers.ValidationError("El nombre es obligatorio.")
+        if re.search(r"\d", limpio):
+            raise serializers.ValidationError("El nombre no puede contener números.")
+        return limpio
+
+    def validate_email(self, value):
+        limpio = value.strip().lower()
+        if not re.match(r"^[^@\s]+@[^@\s]+\.[^@\s]+$", limpio):
+            raise serializers.ValidationError("Ingresa un correo electrónico válido.")
+        return limpio
 
     def create(self, validated_data):
-        password = validated_data.pop('password', None)
-        user = User(**validated_data)
-        if password:
-            user.set_password(password)
-        user.save()
-        return user
-
-    def update(self, instance, validated_data):
-        password = validated_data.pop('password', None)
-        for attr, value in validated_data.items():
-            setattr(instance, attr, value)
-        if password:
-            instance.set_password(password)
-        instance.save()
-        return instance
-
-class AdminUserSerializer(serializers.ModelSerializer):
-    password = serializers.CharField(write_only=True, required=False, allow_blank=True)
-
-    class Meta:
-        model = User
-        fields = ['id', 'username', 'email', 'is_active', 'password', 'groups']
-
-    def create(self, validated_data):
-        password = validated_data.pop('password', None)
-        user = User(**validated_data)
-        if password:
-            user.set_password(password)
-        user.save()
-        return user
-
-    def update(self, instance, validated_data):
-        password = validated_data.pop('password', None)
-        for attr, value in validated_data.items():
-            setattr(instance, attr, value)
-        if password:
-            instance.set_password(password)
-        instance.save()
-        return instance
+        usuario = UsuarioMongo(
+            username=validated_data["username"],
+            nombre=validated_data["nombre"],
+            email=validated_data["email"],
+            password=validated_data["password"],
+            role=validated_data.get("role") or "Corredor",
+            is_active=validated_data.get("is_active", True),
+        )
+        usuario.save()
+        return usuario

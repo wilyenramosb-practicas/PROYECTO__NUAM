@@ -5,6 +5,9 @@ from .serializers import SerializerCalificacion, AdminUserSerializer
 from rest_framework.permissions import AllowAny, IsAuthenticated, BasePermission
 from rest_framework.exceptions import NotFound
 from .models import CalificacionTributaria, UsuarioMongo
+from django.core.cache import cache
+MAX_INTENTOS = 3
+TIEMPO_BLOQUEO_SEG = 300
 
 
 class EsAdmin(BasePermission):
@@ -18,36 +21,93 @@ class LoginApiView(APIView):
     permission_classes = [AllowAny]
 
     def post(self, request):
-        usuario_ingresado = request.data.get("username") or request.data.get("usuario")
-        contrasena_ingresada = request.data.get("password") or request.data.get("contraseña")
-
-        # 1. Permitir acceso inmediato al admin principal por defecto
-        if usuario_ingresado == "admin" and contrasena_ingresada == "admin123":
-            return Response({
-                "mensaje": "Login exitoso",
-                "token": "token-fijo-de-prueba-xyz123",
-                "usuario": "admin",
-                "role": "Administrador",
-                "rol": "Administrador"
-            }, status=status.HTTP_200_OK)
-
-        # 2. Buscar usuarios creados en MongoDB
-        user_db = UsuarioMongo.objects(username=usuario_ingresado, password=contrasena_ingresada).first()
-
-        if user_db:
-            return Response({
-                "mensaje": "Login exitoso",
-                "token": "token-mongo-jwt-xyz123",
-                "usuario": user_db.username,
-                "role": user_db.role,
-                "rol": user_db.role
-            }, status=status.HTTP_200_OK)
-
-        return Response(
-            {"error": "Credenciales inválidas o usuario no encontrado en MongoDB"},
-            status=status.HTTP_400_BAD_REQUEST
+        usuario_ingresado = (
+            request.data.get("username") or request.data.get("usuario") or ""
+        ).strip()
+        contrasena_ingresada = (
+            request.data.get("password") or request.data.get("contraseña") or ""
         )
 
+        clave_base = usuario_ingresado.lower() if usuario_ingresado else "anonimo"
+        clave_intentos = f"login_intentos:{clave_base}"
+        clave_bloqueo = f"login_bloqueado:{clave_base}"
+
+        # 1. Verificar si está bloqueado por exceso de intentos
+        if cache.get(clave_bloqueo):
+            return Response(
+                {
+                    "error": "Has superado el máximo de intentos fallidos. Intenta nuevamente en unos minutos.",
+                    "bloqueado": True,
+                },
+                status=status.HTTP_429_TOO_MANY_REQUESTS,
+            )
+
+        # 2. Acceso inmediato al admin principal por defecto
+        if usuario_ingresado == "admin" and contrasena_ingresada == "admin123":
+            cache.delete(clave_intentos)
+            cache.delete(clave_bloqueo)
+            return Response(
+                {
+                    "mensaje": "Login exitoso",
+                    "token": "token-fijo-de-prueba-xyz123",
+                    "usuario": "admin",
+                    "role": "Administrador",
+                    "rol": "Administrador",
+                },
+                status=status.HTTP_200_OK,
+            )
+
+        # 3. Buscar usuario en MongoDB por username
+        user_encontrado = UsuarioMongo.objects(username=usuario_ingresado).first()
+
+        if user_encontrado:
+            # Revisar si la cuenta está desactivada antes de validar contraseña
+            if getattr(user_encontrado, "is_active", True) is False:
+                return Response(
+                    {
+                        "error": "Esta cuenta se encuentra desactivada. Contacta al administrador de TI.",
+                        "desactivado": True,
+                    },
+                    status=status.HTTP_403_FORBIDDEN,
+                )
+
+            if user_encontrado.password == contrasena_ingresada:
+                cache.delete(clave_intentos)
+                cache.delete(clave_bloqueo)
+                return Response(
+                    {
+                        "mensaje": "Login exitoso",
+                        "token": "token-mongo-jwt-xyz123",
+                        "usuario": user_encontrado.username,
+                        "role": user_encontrado.role,
+                        "rol": user_encontrado.role,
+                    },
+                    status=status.HTTP_200_OK,
+                )
+
+        # 4. Credenciales inválidas: sumar intento fallido
+        intentos = cache.get(clave_intentos, 0) + 1
+
+        if intentos >= MAX_INTENTOS:
+            cache.set(clave_bloqueo, True, timeout=TIEMPO_BLOQUEO_SEG)
+            cache.delete(clave_intentos)
+            return Response(
+                {
+                    "error": f"Demasiados intentos fallidos ({MAX_INTENTOS}). Cuenta bloqueada temporalmente por 5 minutos.",
+                    "bloqueado": True,
+                },
+                status=status.HTTP_429_TOO_MANY_REQUESTS,
+            )
+
+        cache.set(clave_intentos, intentos, timeout=TIEMPO_BLOQUEO_SEG)
+        restantes = MAX_INTENTOS - intentos
+
+        return Response(
+            {
+                "error": f"Credenciales inválidas. Te quedan {restantes} intento(s) antes del bloqueo temporal.",
+                "intentos_restantes": restantes,
+            },
+            status=status.HTTP_400_BAD_REQUEST,)
 
 class RegistrarUsuarioApiView(APIView):
     authentication_classes = []
@@ -72,43 +132,38 @@ class RegistrarUsuarioApiView(APIView):
         return Response(data, status=status.HTTP_200_OK)
 
     def post(self, request):
-        username = request.data.get("username") or request.data.get("usuario")
-        nombre = (
-            request.data.get("nombre") 
-            or request.data.get("nombreCompleto") 
-            or request.data.get("nombre_completo") 
-            or request.data.get("name") 
-            or "Sin Nombre"
+        payload = {
+            "username": request.data.get("username") or request.data.get("usuario") or "",
+            "nombre": (
+                request.data.get("nombre")
+                or request.data.get("nombreCompleto")
+                or request.data.get("nombre_completo")
+                or request.data.get("name")
+                or ""
+            ),
+            "email": request.data.get("email") or request.data.get("correo") or "",
+            "password": request.data.get("password") or request.data.get("contraseña") or "",
+            "role": request.data.get("role") or request.data.get("rol") or "Corredor",
+        }
+
+        serializer = AdminUserSerializer(data=payload)
+        if not serializer.is_valid():
+            return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+
+        nuevo_usuario = serializer.save()
+
+        return Response(
+            {
+                "id": str(nuevo_usuario.id),
+                "mensaje": "¡Usuario creado con éxito en MongoDB!",
+                "usuario": nuevo_usuario.username,
+                "nombre": nuevo_usuario.nombre,
+                "email": nuevo_usuario.email,
+                "rol": nuevo_usuario.role,
+                "is_active": nuevo_usuario.is_active,
+            },
+            status=status.HTTP_201_CREATED,
         )
-        email = request.data.get("email") or request.data.get("correo")
-        password = request.data.get("password") or request.data.get("contraseña")
-        role = request.data.get("role") or request.data.get("rol") or "Corredor"
-
-        if not username or not password:
-            return Response({"error": "Faltan datos obligatorios."}, status=status.HTTP_400_BAD_REQUEST)
-
-        if UsuarioMongo.objects(username=username).first():
-            return Response({"error": "El usuario ya existe."}, status=status.HTTP_400_BAD_REQUEST)
-
-        nuevo_usuario = UsuarioMongo(
-            username=username,
-            nombre=nombre,
-            email=email,
-            password=password,
-            role=role,
-            is_active=True
-        )
-        nuevo_usuario.save()
-
-        return Response({
-            "id": str(nuevo_usuario.id),
-            "mensaje": "¡Usuario creado con éxito en MongoDB!",
-            "usuario": username,
-            "nombre": nombre,
-            "email": email,
-            "rol": role,
-            "is_active": True
-        }, status=status.HTTP_201_CREATED)
 
 
 class LogoutApiView(APIView):
@@ -120,62 +175,6 @@ class LogoutApiView(APIView):
             {"mensaje": "Sesión cerrada exitosamente."},
             status=status.HTTP_200_OK
         )
-
-
-class AdminUserListCreateView(APIView):
-    authentication_classes = []
-    permission_classes = [AllowAny]
-
-    def get(self, request):
-        usuarios = UsuarioMongo.objects()
-        data = []
-        for u in usuarios:
-            nombre_val = getattr(u, 'nombre', '-')
-            data.append({
-                "id": str(u.id),
-                "username": u.username,
-                "nombre": nombre_val,
-                "email": getattr(u, 'email', '-'),
-                "rol": getattr(u, 'role', 'Corredor'),
-                "is_active": getattr(u, 'is_active', True)
-            })
-        return Response(data, status=status.HTTP_200_OK)
-
-    def post(self, request):
-        # Redirige o reutiliza la lógica de creación limpia en MongoDB
-        username = request.data.get("username")
-        nombre = request.data.get("nombre") or request.data.get("first_name") or "Sin Nombre"
-        email = request.data.get("email")
-        password = request.data.get("password")
-        role = request.data.get("rol") or request.data.get("role") or "Corredor"
-
-        if not username or not password:
-            return Response({"error": "Faltan datos obligatorios."}, status=status.HTTP_400_BAD_REQUEST)
-
-        if UsuarioMongo.objects(username=username).first():
-            return Response({"error": "El usuario ya existe."}, status=status.HTTP_400_BAD_REQUEST)
-
-        nuevo_usuario = UsuarioMongo(
-            username=username,
-            nombre=nombre,
-            email=email,
-            password=password,
-            role=role,
-            is_active=True
-        )
-        nuevo_usuario.save()
-
-        return Response({
-            "mensaje": "Usuario creado",
-            "data": {
-                "id": str(nuevo_usuario.id),
-                "username": nuevo_usuario.username,
-                "nombre": nuevo_usuario.nombre,
-                "email": nuevo_usuario.email,
-                "rol": nuevo_usuario.role,
-                "is_active": True
-            }
-        }, status=status.HTTP_201_CREATED)
 
 
 class AdminUserDetailView(APIView):

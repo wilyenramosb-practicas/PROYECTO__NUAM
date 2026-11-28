@@ -18,11 +18,14 @@ export default function AdminDashboard({ onLogout }) {
 
   const [formData, setFormData] = useState({
     username: '',
-    nombre: '', // Corregido de first_name a nombre
+    nombre: '',
     email: '',
     password: '',
     rol: 'Corredor'
   });
+
+  const [fieldErrors, setFieldErrors] = useState({});
+  const [mensajeExito, setMensajeExito] = useState('');
 
   const [columnasSII, setColumnasSII] = useState([
     { id: 8, codigo: 'Col 8', nombre: 'RENTAS ATRIBUIDAS (ISFUT)' },
@@ -44,14 +47,25 @@ export default function AdminDashboard({ onLogout }) {
     }
   };
 
+  const handleInputChange = (campo, valor) => {
+    setFormData((prev) => ({ ...prev, [campo]: valor }));
+    if (fieldErrors[campo]) {
+      setFieldErrors((prev) => ({ ...prev, [campo]: '' }));
+    }
+    if (mensajeExito) {
+      setMensajeExito('');
+    }
+  };
+
   const handleCrearUsuarioSubmit = async (e) => {
     e.preventDefault();
-    if (!formData.username || !formData.email || !formData.password || !formData.nombre) return;
+    setFieldErrors({});
+    setMensajeExito('');
 
     try {
       // Petición real al backend para crear el usuario en MongoDB
       const nuevoUsuario = await createUsuarioApi(formData);
-      
+
       setUsuarios([nuevoUsuario, ...usuarios]);
 
       const nuevoLog = {
@@ -66,10 +80,23 @@ export default function AdminDashboard({ onLogout }) {
 
       // Limpiar formulario
       setFormData({ username: '', nombre: '', email: '', password: '', rol: 'Corredor' });
-      alert("Usuario creado y guardado exitosamente en MongoDB.");
+      setMensajeExito("Usuario creado y guardado exitosamente en MongoDB.");
       cargarUsuarios();
     } catch (error) {
-      alert("Error al crear el usuario en el servidor. Verifique los datos.");
+      const rawErrors = error?.fieldErrors || error?.response?.data;
+
+      if (rawErrors && typeof rawErrors === 'object') {
+        const mapeados = {};
+        Object.entries(rawErrors).forEach(([clave, valor]) => {
+          const keyFrontend = clave === 'role' ? 'rol' : clave;
+          mapeados[keyFrontend] = Array.isArray(valor) ? valor[0] : String(valor);
+        });
+        setFieldErrors(mapeados);
+      } else {
+        setFieldErrors({
+          general: "Error al crear el usuario en el servidor. Verifique la conexión o los datos."
+        });
+      }
     }
   };
 
@@ -203,67 +230,90 @@ export default function AdminDashboard({ onLogout }) {
                   <div className="card bg-light border-0 p-4 rounded-3 shadow-sm">
                     <h6 className="fw-bold text-dark mb-2">Crear Nuevo Usuario (HU-07)</h6>
                     <small className="text-muted mb-3 d-block">Asigna contraseña segura y rol normativo.</small>
+
+                    {mensajeExito && (
+                      <div className="alert alert-success py-2 small" role="alert">
+                        {mensajeExito}
+                      </div>
+                    )}
+
+                    {fieldErrors.general && (
+                      <div className="alert alert-danger py-2 small" role="alert">
+                        {fieldErrors.general}
+                      </div>
+                    )}
                     
-                    <form onSubmit={handleCrearUsuarioSubmit}>
+                    <form onSubmit={handleCrearUsuarioSubmit} noValidate>
                       <div className="mb-2">
                         <label className="form-label small fw-bold text-muted">Nombre de Usuario (Username)</label>
                         <input
                           type="text"
-                          className="form-control form-control-sm"
+                          className={`form-control form-control-sm ${fieldErrors.username ? 'is-invalid' : ''}`}
                           value={formData.username}
-                          onChange={(e) => setFormData({ ...formData, username: e.target.value })}
-                          required
+                          onChange={(e) => handleInputChange('username', e.target.value)}
                           placeholder="Ej. cmendoza"
                         />
+                        {fieldErrors.username && (
+                          <div className="invalid-feedback d-block">{fieldErrors.username}</div>
+                        )}
                       </div>
 
                       <div className="mb-2">
                         <label className="form-label small fw-bold text-muted">Nombre Completo</label>
                         <input
                           type="text"
-                          className="form-control form-control-sm"
+                          className={`form-control form-control-sm ${fieldErrors.nombre ? 'is-invalid' : ''}`}
                           value={formData.nombre}
-                          onChange={(e) => setFormData({ ...formData, nombre: e.target.value })}
-                          required
+                          onChange={(e) => handleInputChange('nombre', e.target.value)}
                           placeholder="Ej. Carlos Mendoza"
                         />
+                        {fieldErrors.nombre && (
+                          <div className="invalid-feedback d-block">{fieldErrors.nombre}</div>
+                        )}
                       </div>
 
                       <div className="mb-2">
                         <label className="form-label small fw-bold text-muted">Correo Electrónico</label>
                         <input
                           type="email"
-                          className="form-control form-control-sm"
+                          className={`form-control form-control-sm ${fieldErrors.email ? 'is-invalid' : ''}`}
                           value={formData.email}
-                          onChange={(e) => setFormData({ ...formData, email: e.target.value })}
-                          required
+                          onChange={(e) => handleInputChange('email', e.target.value)}
                           placeholder="Ej. cmendoza@nuam.cl"
                         />
+                        {fieldErrors.email && (
+                          <div className="invalid-feedback d-block">{fieldErrors.email}</div>
+                        )}
                       </div>
 
                       <div className="mb-2">
                         <label className="form-label small fw-bold text-muted">Contraseña</label>
                         <input
                           type="password"
-                          className="form-control form-control-sm"
+                          className={`form-control form-control-sm ${fieldErrors.password ? 'is-invalid' : ''}`}
                           value={formData.password}
-                          onChange={(e) => setFormData({ ...formData, password: e.target.value })}
-                          required
+                          onChange={(e) => handleInputChange('password', e.target.value)}
                           placeholder="••••••••"
                         />
+                        {fieldErrors.password && (
+                          <div className="invalid-feedback d-block">{fieldErrors.password}</div>
+                        )}
                       </div>
 
                       <div className="mb-3">
                         <label className="form-label small fw-bold text-muted">Rol Asignado (RBAC)</label>
                         <select
-                          className="form-select form-select-sm fw-bold"
+                          className={`form-select form-select-sm fw-bold ${fieldErrors.rol ? 'is-invalid' : ''}`}
                           value={formData.rol}
-                          onChange={(e) => setFormData({ ...formData, rol: e.target.value })}
+                          onChange={(e) => handleInputChange('rol', e.target.value)}
                         >
                           <option value="Corredor">Corredor de Bolsa</option>
                           <option value="Auditor">Auditor de Compliance</option>
                           <option value="Administrador">Administrador de TI</option>
                         </select>
+                        {fieldErrors.rol && (
+                          <div className="invalid-feedback d-block">{fieldErrors.rol}</div>
+                        )}
                       </div>
 
                       <button type="submit" className="btn btn-naranja btn-sm w-100 fw-bold py-2 shadow-sm">

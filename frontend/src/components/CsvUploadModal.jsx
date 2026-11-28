@@ -44,9 +44,9 @@ export default function CsvUploadModal({ isOpen, onClose, onProcessBulkUpload })
 
       // Mapeo adaptado exactamente a los campos del Backend
       parsedRows.push({
-        ejercicio: parseInt(rowObj['ejercicio'] || rowObj['ano'] || 2026),
+        ejercicio: parseInt(rowObj['ejercicio'] || rowObj['ano'] || 2026, 10),
         instrumento: (rowObj['instrumento'] || rowObj['codigo'] || 'sin_instrumento').toLowerCase(),
-        secuencia_evento: parseInt(rowObj['secuencia_evento'] || rowObj['secuencia'] || 1),
+        secuencia_evento: parseInt(rowObj['secuencia_evento'] || rowObj['secuencia'] || 1, 10),
         fecha_pago: rowObj['fecha_pago'] || rowObj['fecha'] || "",
         descripcion: rowObj['descripcion'] || "",
         isfut_isift: rowObj['isfut_isift'] || rowObj['isfut'] || "",
@@ -67,18 +67,29 @@ export default function CsvUploadModal({ isOpen, onClose, onProcessBulkUpload })
 
     setLoading(true);
     try {
-      // Usamos tu función createCalificacionApi que ya incluye el Token y la URL base http://localhost:8000/api
-      // Como tu backend ahora soporta listas (many=True), enviamos todo el arreglo de golpe:
+      // 1. Guardar el lote en el backend (soporta listas con many=True)
       await createCalificacionApi(previewData);
-
-      alert("¡Carga masiva procesada e integrada correctamente!");
-      onProcessBulkUpload(previewData);
-      onClose();
     } catch (error) {
       console.error("Error al ingestar el lote:", error);
       alert("Error al conectar con el servidor. Revisa que Django esté encendido.");
-    } finally {
       setLoading(false);
+      return;
+    }
+
+    // 2. El lote ya se guardó correctamente en el backend
+    alert("¡Carga masiva procesada e integrada correctamente!");
+
+    try {
+      if (typeof onProcessBulkUpload === 'function') {
+        await onProcessBulkUpload(previewData);
+      }
+    } catch (callbackError) {
+      console.error("Error al actualizar la vista tras la carga masiva:", callbackError);
+    } finally {
+      setFile(null);
+      setPreviewData([]);
+      setLoading(false);
+      onClose();
     }
   };
 

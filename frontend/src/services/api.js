@@ -13,12 +13,28 @@ const getHeaders = () => {
 // 1. AUTENTICACIÓN
 export async function loginApi(credentials) {
     const response = await fetch(`${API_URL}/login/`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(credentials)
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(credentials)
     });
-    if (!response.ok) throw new Error('Error en autenticación');
-    return response.json();
+
+    let data = null;
+    try {
+        data = await response.json();
+    } catch {
+        data = null;
+    }
+
+    if (!response.ok) {
+        const err = new Error(data?.error || 'Error en autenticación');
+        err.status = response.status;
+        if (data && typeof data === 'object') {
+            err.data = data;
+        }
+        throw err;
+    }
+
+    return data;
 }
 
 export async function logoutApi() {
@@ -70,7 +86,7 @@ export async function deleteCalificacionApi(id) {
 // 3. GESTIÓN DE USUARIOS (ADMIN / RBAC)
 export async function getUsuariosApi() {
     const response = await fetch(`${API_URL}/usuarios/`, {
-    headers: getHeaders()
+        headers: getHeaders()
     });
     if (!response.ok) throw new Error('Error al cargar usuarios');
     return response.json();
@@ -78,19 +94,34 @@ export async function getUsuariosApi() {
 
 export async function createUsuarioApi(userData) {
     const response = await fetch(`${API_URL}/usuarios/`, {
-    method: 'POST',
-    headers: getHeaders(),
-    body: JSON.stringify(userData)
+        method: 'POST',
+        headers: getHeaders(),
+        body: JSON.stringify(userData)
     });
-    if (!response.ok) throw new Error('Error al crear usuario');
-    return response.json();
+
+    let data = null;
+    try {
+        data = await response.json();
+    } catch {
+        data = null;
+    }
+
+    if (!response.ok) {
+        const err = new Error(data?.error || 'Error al crear usuario');
+        if (data && typeof data === 'object') {
+            err.fieldErrors = data;
+        }
+        throw err;
+    }
+
+    return data;
 }
 
 export async function updateUsuarioApi(id, userData) {
     const response = await fetch(`${API_URL}/usuarios/${id}/`, {
-    method: 'PATCH',
-    headers: getHeaders(),
-    body: JSON.stringify(userData)
+        method: 'PATCH',
+        headers: getHeaders(),
+        body: JSON.stringify(userData)
     });
     if (!response.ok) throw new Error('Error al actualizar usuario');
     return response.json();

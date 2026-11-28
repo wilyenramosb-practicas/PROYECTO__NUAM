@@ -4,28 +4,66 @@ import { loginApi } from '../services/api';
 export default function LoginModal({ onLogin }) {
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
-  const [error, setError] = useState('');
+  const [error, setError] = useState(null); // { mensaje: '', tipo: 'danger' | 'warning' }
+  const [bloqueado, setBloqueado] = useState(false);
   const [loading, setLoading] = useState(false);
+
+  const handleUsernameChange = (e) => {
+    setUsername(e.target.value);
+    if (bloqueado) setBloqueado(false);
+    if (error) setError(null);
+  };
+
+  const handlePasswordChange = (e) => {
+    setPassword(e.target.value);
+    if (error) setError(null);
+  };
 
   const handleLoginSubmit = async (e) => {
     e.preventDefault();
-    setError('');
+    setError(null);
     setLoading(true);
 
     try {
       // Petición real al backend de Django
       const data = await loginApi({ username, password });
-      
+
+      setBloqueado(false);
+
       // Guardamos el token en el navegador para autenticar peticiones futuras
       localStorage.setItem('token', data.token);
 
       // Iniciamos sesión pasando los datos reales devueltos por Django
       onLogin({
-        nombre: data.nombre || username,
-        rol: data.rol // 'Administrador', 'Corredor' o 'Auditor'
+        nombre: data.nombre || data.usuario || username,
+        rol: data.rol || data.role // 'Administrador', 'Corredor' o 'Auditor'
       });
     } catch (err) {
-      setError('Credenciales incorrectas o error de conexión con el servidor de Django.');
+      const info = err?.data;
+
+      if (info?.bloqueado || err?.status === 429) {
+        setBloqueado(true);
+        setError({
+          mensaje:
+            info?.error ||
+            'Demasiados intentos fallidos. Cuenta bloqueada temporalmente.',
+          tipo: 'danger'
+        });
+      } else if (info?.desactivado || err?.status === 403) {
+        setError({
+          mensaje:
+            info?.error ||
+            'Esta cuenta se encuentra desactivada. Contacta al administrador.',
+          tipo: 'warning'
+        });
+      } else {
+        setError({
+          mensaje:
+            info?.error ||
+            'Credenciales incorrectas o error de conexión con el servidor',
+          tipo: 'warning'
+        });
+      }
     } finally {
       setLoading(false);
     }
@@ -39,16 +77,16 @@ export default function LoginModal({ onLogin }) {
             <div className="bg-naranja rounded-3 d-inline-flex align-items-center justify-content-center font-weight-bold fs-3 text-white mb-2 shadow-sm" style={{ width: '50px', height: '50px' }}>
               N
             </div>
-            <h4 className="modal-title h5 font-weight-bold mb-0">Módulo DJ1948 - Login</h4>
-            <small className="text-white-50">Autenticación Segura Backend Django</small>
+            <h4 className="modal-title h5 font-weight-bold mb-0">Nuam</h4>
+            <small className="text-white-50">Autenticacion</small>
           </div>
           
           <form onSubmit={handleLoginSubmit}>
             <div className="modal-body p-4 bg-light">
               
               {error && (
-                <div className="alert alert-danger py-2 small mb-3">
-                  {error}
+                <div className={`alert alert-${error.tipo} py-2 small mb-3`} role="alert">
+                  {error.mensaje}
                 </div>
               )}
 
@@ -58,9 +96,9 @@ export default function LoginModal({ onLogin }) {
                   type="text"
                   className="form-control form-control-sm"
                   value={username}
-                  onChange={(e) => setUsername(e.target.value)}
+                  onChange={handleUsernameChange}
                   required
-                  placeholder="Ej. admin, corredor o auditor"
+                  placeholder="Ej. wil, demian, nico"
                 />
               </div>
 
@@ -70,21 +108,24 @@ export default function LoginModal({ onLogin }) {
                   type="password"
                   className="form-control form-control-sm"
                   value={password}
-                  onChange={(e) => setPassword(e.target.value)}
+                  onChange={handlePasswordChange}
                   required
                   placeholder="••••••••"
                 />
               </div>
-
-              <div className="p-2 bg-white rounded border small text-muted">
-                <strong>Nota de Integración:</strong><br />
-                Las credenciales se validan directamente contra la base de datos a través de Django REST Framework.
-              </div>
             </div>
 
             <div className="modal-footer bg-white py-3">
-              <button type="submit" disabled={loading} className="btn btn-naranja w-100 py-2 fw-bold shadow-sm">
-                {loading ? 'Validando con Django...' : 'Iniciar Sesión'}
+              <button
+                type="submit"
+                disabled={loading || bloqueado}
+                className="btn btn-naranja w-100 py-2 fw-bold shadow-sm"
+              >
+                {loading
+                  ? 'Validando con Django...'
+                  : bloqueado
+                  ? 'Acceso bloqueado temporalmente'
+                  : 'Iniciar Sesión'}
               </button>
             </div>
           </form>

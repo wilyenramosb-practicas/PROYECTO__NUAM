@@ -33,7 +33,7 @@ export default function App() {
   const cargarCalificaciones = async () => {
     try {
       const data = await getCalificacionesApi();
-      setDataGridRows(data);
+      setDataGridRows(Array.isArray(data) ? data : []);
     } catch (error) {
       console.error("Error al cargar calificaciones desde el backend:", error);
     }
@@ -74,31 +74,9 @@ export default function App() {
     }
   };
 
-  // Procesar Carga Masiva CSV (HU-04)
-// Procesar Carga Masiva CSV (HU-04)
-  const handleProcessBulkUpload = async (previewData) => {
-    try {
-      // Enviamos el arreglo completo de una sola vez
-      const response = await fetch('/api/calificaciones/', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify(previewData)
-      });
-
-      if (response.ok) {
-        alert("¡Carga masiva procesada e integrada correctamente!");
-        cargarCalificaciones();
-      } else {
-        const errData = await response.json();
-        console.error("Error del servidor en lote:", errData);
-        alert("El servidor rechazó la carga masiva. Revisa la consola.");
-      }
-    } catch (error) {
-      console.error("Error de red durante la ingesta masiva:", error);
-      alert("Error de red al conectar con el servidor.");
-    }
+  // Refrescar grilla tras la ingesta masiva CSV (HU-04)
+  const handleProcessBulkUpload = async () => {
+    await cargarCalificaciones();
   };
 
   // Registrar ELIMINACIÓN
