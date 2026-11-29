@@ -5,3 +5,5 @@ sqlparse==0.6.1
 tzdata==2026.6
 mongoengine
 django-cors-headers
+PyJWT>=2.8.0
+

@@ -31,13 +31,16 @@ export default function LoginModal({ onLogin }) {
       setBloqueado(false);
 
       // Guardamos el token en el navegador para autenticar peticiones futuras
-      localStorage.setItem('token', data.token);
+      sessionStorage.setItem('token', data.token);
 
       // Iniciamos sesión pasando los datos reales devueltos por Django
       onLogin({
-        nombre: data.nombre || data.usuario || username,
-        rol: data.rol || data.role // 'Administrador', 'Corredor' o 'Auditor'
-      });
+              ...data,
+              nombre: data.nombre || data.usuario || data.username || credentials.username,
+              usuario: data.usuario || data.username || username,
+              rol: data.rol || data.role || 'Corredor',
+              token: data.token,
+            });
     } catch (err) {
       const info = err?.data;
 

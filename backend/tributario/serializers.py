@@ -1,13 +1,15 @@
+import datetime
 import re
 from rest_framework import serializers
-from .models import CalificacionTributaria, UsuarioMongo
+from .models import CalificacionTributaria, UsuarioMongo, MovimientoAuditoria
+from django.contrib.auth.hashers import identify_hasher, make_password
 
 
 class SerializerCalificacion(serializers.Serializer):
     ejercicio = serializers.IntegerField(required=True, help_text="Año o ejercicio tributario")
     instrumento = serializers.CharField(required=True, max_length=100, help_text="Nombre o codigo de ingreso")
     secuencia_evento = serializers.IntegerField(required=True, help_text="Numero de secuencia del evento")
-    
+
     # Campos opcionales que envía el frontend
     fecha_pago = serializers.CharField(required=False, allow_blank=True, default="")
     descripcion = serializers.CharField(required=False, allow_blank=True, default="")
@@ -15,6 +17,7 @@ class SerializerCalificacion(serializers.Serializer):
     origen = serializers.CharField(required=False, allow_blank=True, default="")
     factor_actualizacion = serializers.FloatField(required=False, default=1.0)
     fuente_ingreso = serializers.CharField(required=False, allow_blank=True, default="")
+    ultima_modificacion = serializers.CharField(required=False, allow_blank=True, default="Original")
 
     def validate_ejercicio(self, value):
         if not (2000 <= value <= 2026):
@@ -27,25 +30,35 @@ class SerializerCalificacion(serializers.Serializer):
         return name.strip().lower()
 
     def validate(self, data):
-        ejercicio = data.get('ejercicio')
-        instrumento = data.get('instrumento')
-        secuencia_evento = data.get('secuencia_evento')
+        ejercicio = data.get(
+            "ejercicio",
+            getattr(self.instance, "ejercicio", None),
+        )
+        instrumento = data.get(
+            "instrumento",
+            getattr(self.instance, "instrumento", None),
+        )
+        secuencia_evento = data.get(
+            "secuencia_evento",
+            getattr(self.instance, "secuencia_evento", None),
+        )
 
-        # 1. Validar duplicados por la triple clave única (mantiene la integridad)
-        duplicado = CalificacionTributaria.objects(
-            ejercicio=ejercicio,
-            instrumento=instrumento,
-            secuencia_evento=secuencia_evento
-        ).first()
-
-        if duplicado:
-            raise serializers.ValidationError(
-                "Ya existe una calificacion tributaria para este ejercicio, instrumento y secuencia."
+        if ejercicio is not None and instrumento and secuencia_evento is not None:
+            query = CalificacionTributaria.objects(
+                ejercicio=ejercicio,
+                instrumento=instrumento,
+                secuencia_evento=secuencia_evento,
             )
-        
-        # 2. La validación de la suma acumulada de factores ha sido desactivada temporalmente 
-        # para permitir que todas las cargas entren sin restricciones.
-        
+
+            # Si estamos editando un registro existente, excluimos su propio ID
+            if self.instance is not None:
+                query = query.filter(id__ne=self.instance.id)
+
+            if query.first():
+                raise serializers.ValidationError(
+                    "Ya existe otra calificación tributaria con ese ejercicio, instrumento y secuencia."
+                )
+
         return data
 
     def create(self, validated_data):
@@ -53,14 +66,14 @@ class SerializerCalificacion(serializers.Serializer):
         if isinstance(validated_data, list):
             resultados = []
             for item in validated_data:
-                ejercicio = item.get('ejercicio')
-                instrumento = item.get('instrumento')
-                secuencia_evento = item.get('secuencia_evento')
+                ejercicio = item.get("ejercicio")
+                instrumento = item.get("instrumento")
+                secuencia_evento = item.get("secuencia_evento")
 
                 obj = CalificacionTributaria.objects(
                     ejercicio=ejercicio,
                     instrumento=instrumento,
-                    secuencia_evento=secuencia_evento
+                    secuencia_evento=secuencia_evento,
                 ).first()
 
                 if obj:
@@ -73,14 +86,14 @@ class SerializerCalificacion(serializers.Serializer):
             return resultados
 
         # Si es un solo registro individual
-        ejercicio = validated_data.get('ejercicio')
-        instrumento = validated_data.get('instrumento')
-        secuencia_evento = validated_data.get('secuencia_evento')
+        ejercicio = validated_data.get("ejercicio")
+        instrumento = validated_data.get("instrumento")
+        secuencia_evento = validated_data.get("secuencia_evento")
 
         obj = CalificacionTributaria.objects(
             ejercicio=ejercicio,
             instrumento=instrumento,
-            secuencia_evento=secuencia_evento
+            secuencia_evento=secuencia_evento,
         ).first()
 
         if obj:
@@ -94,12 +107,10 @@ class SerializerCalificacion(serializers.Serializer):
     def update(self, instance, validated_data):
         for key, value in validated_data.items():
             setattr(instance, key, value)
+        if "ultima_modificacion" not in validated_data or not validated_data["ultima_modificacion"]:
+            instance.ultima_modificacion = datetime.datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S")
         instance.save()
         return instance
-
-import re
-from rest_framework import serializers
-from .models import UsuarioMongo
 
 
 class AdminUserSerializer(serializers.Serializer):
@@ -135,13 +146,51 @@ class AdminUserSerializer(serializers.Serializer):
         return limpio
 
     def create(self, validated_data):
+        raw_password = validated_data["password"]
+        try:
+            identify_hasher(raw_password)
+            hashed_password = raw_password
+        except Exception:
+            hashed_password = make_password(raw_password)
+
         usuario = UsuarioMongo(
             username=validated_data["username"],
             nombre=validated_data["nombre"],
             email=validated_data["email"],
-            password=validated_data["password"],
+            password=hashed_password,
             role=validated_data.get("role") or "Corredor",
             is_active=validated_data.get("is_active", True),
         )
         usuario.save()
         return usuario
+
+
+class SerializerMovimientoAuditoria(serializers.Serializer):
+    id = serializers.CharField(read_only=True)
+    fecha = serializers.DateTimeField(read_only=True, format="%Y-%m-%d %H:%M:%S")
+    usuario = serializers.CharField(required=True, max_length=150)
+    rol = serializers.CharField(required=False, default="Desconocido", max_length=50)
+    accion = serializers.CharField(required=True, max_length=80)
+    detalle = serializers.CharField(required=True)
+
+    def validate_usuario(self, value):
+        limpio = value.strip()
+        if not limpio:
+            raise serializers.ValidationError("El usuario es obligatorio para el registro de auditoría.")
+        return limpio
+
+    def validate_accion(self, value):
+        limpio = value.strip().upper()
+        if not limpio:
+            raise serializers.ValidationError("La acción es obligatoria para el registro de auditoría.")
+        return limpio
+
+    def create(self, validated_data):
+        movimiento = MovimientoAuditoria(
+            usuario=validated_data["usuario"],
+            rol=validated_data.get("rol") or "Desconocido",
+            accion=validated_data["accion"],
+            detalle=validated_data["detalle"],
+        )
+        movimiento.save()
+        return movimiento

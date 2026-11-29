@@ -4,6 +4,7 @@ import CsvUploadModal from './components/CsvUploadModal';
 import ManualEntryModal from './components/ManualEntryModal';
 import LoginModal from './components/LoginModal';
 import AdminDashboard from './components/AdminDashboard';
+import AuditLogPanel from './components/AuditLogPanel';
 import { 
   getCalificacionesApi, 
   createCalificacionApi, 
@@ -12,12 +13,21 @@ import {
   logoutApi 
 } from './services/api';
 
+const SESSION_USER_KEY = 'nuam_session_user';
+
 export default function App() {
-  const [currentUser, setCurrentUser] = useState(null);
+  const [currentUser, setCurrentUser] = useState(() => {
+    try {
+      const saved = sessionStorage.getItem(SESSION_USER_KEY);
+      return saved ? JSON.parse(saved) : null;
+    } catch {
+      return null;
+    }
+  });
   const [isCsvModalOpen, setIsCsvModalOpen] = useState(false);
   const [isManualModalOpen, setIsManualModalOpen] = useState(false);
   const [dataGridRows, setDataGridRows] = useState([]);
-
+  const [auditorTab, setAuditorTab] = useState('calificaciones');
   const [filtros, setFiltros] = useState({
     mercado: 'Acciones',
     ejercicio: '2026'
@@ -26,6 +36,7 @@ export default function App() {
   // Cargar calificaciones desde Django al autenticarse (si no es Admin)
   useEffect(() => {
     if (currentUser && currentUser.rol !== 'Administrador') {
+      setAuditorTab('calificaciones');
       cargarCalificaciones();
     }
   }, [currentUser]);
@@ -39,20 +50,47 @@ export default function App() {
     }
   };
 
+  const handleLoginSuccess = (user) => {
+    setCurrentUser(user);
+    try {
+      sessionStorage.setItem(SESSION_USER_KEY, JSON.stringify(user));
+      if (user?.token) {
+        sessionStorage.setItem('token', user.token);
+      }
+      const nombreUsuario = user?.usuario || user?.username || '';
+      const rolUsuario = user?.rol || user?.role || '';
+      if (nombreUsuario) {
+        sessionStorage.setItem('usuario', nombreUsuario);
+      }
+      if (rolUsuario) {
+        sessionStorage.setItem('rol', rolUsuario);
+      }
+    } catch {
+      // Ignorar errores de almacenamiento si el navegador los bloquea
+    }
+  };
+
   const handleLogout = async () => {
     try {
       await logoutApi();
     } catch (e) {
       // Ignorar error de red al salir
     }
+    sessionStorage.removeItem(SESSION_USER_KEY);
+    sessionStorage.removeItem('token');
+    sessionStorage.removeItem('usuario');
+    sessionStorage.removeItem('rol');
     localStorage.removeItem('token');
+    localStorage.removeItem('usuario');
+    localStorage.removeItem('rol');
     setCurrentUser(null);
     setDataGridRows([]);
+    setAuditorTab('calificaciones');
   };
 
   // Si no hay usuario autenticado, mostramos el Login
   if (!currentUser) {
-    return <LoginModal onLogin={(user) => setCurrentUser(user)} />;
+    return <LoginModal onLogin={handleLoginSuccess} />;
   }
 
   // Si el usuario es Administrador, cargamos su panel de gestión corporativa RBAC
@@ -147,18 +185,45 @@ export default function App() {
       {/* CUERPO PRINCIPAL */}
       <main className="container pb-5">
         {rol === 'Auditor' && (
-          <div className="alert alert-warning py-2 mb-4 shadow-sm" role="alert">
-            <strong>Modo Auditor de Compliance Activo:</strong> Acceso exclusivo en <span className="badge bg-dark text-white">Solo Lectura</span> sincronizado con Django.
-          </div>
+          <>
+            <div className="alert alert-warning py-2 mb-3 shadow-sm" role="alert">
+              <strong>Modo Auditor de Compliance Activo:</strong> Acceso exclusivo en <span className="badge bg-dark text-white">Solo Lectura</span> sincronizado con Django.
+            </div>
+
+            <ul className="nav nav-tabs mb-3">
+              <li className="nav-item">
+                <button
+                  type="button"
+                  className={`nav-link fw-semibold ${auditorTab === 'calificaciones' ? 'active' : ''}`}
+                  onClick={() => setAuditorTab('calificaciones')}
+                >
+                  Calificaciones Tributarias
+                </button>
+              </li>
+              <li className="nav-item">
+                <button
+                  type="button"
+                  className={`nav-link fw-semibold ${auditorTab === 'bitacora' ? 'active' : ''}`}
+                  onClick={() => setAuditorTab('bitacora')}
+                >
+                  Bitácora de Movimientos
+                </button>
+              </li>
+            </ul>
+          </>
         )}
 
-        {/* GRILLA TRIBUTARIA */}
-        <TaxDataGrid 
-          rows={dataGridRows} 
-          onDeleteRow={handleDeleteRow} 
-          onUpdateRow={handleUpdateRow} 
-          isAuditor={rol === 'Auditor'} 
-        />
+        {/* CONTENIDO PRINCIPAL */}
+        {rol === 'Auditor' && auditorTab === 'bitacora' ? (
+          <AuditLogPanel />
+        ) : (
+          <TaxDataGrid 
+            rows={dataGridRows} 
+            onDeleteRow={handleDeleteRow} 
+            onUpdateRow={handleUpdateRow} 
+            isAuditor={rol === 'Auditor'} 
+          />
+        )}
       </main>
 
       {/* MODALES DE ACCIÓN */}
