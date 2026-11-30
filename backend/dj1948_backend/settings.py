@@ -148,7 +148,19 @@ REST_FRAMEWORK = {
     ]
 }
 
+from corsheaders.defaults import default_headers
+
 CORS_ALLOWED_ORIGINS = [
     "http://localhost:5173",
     "http://127.0.0.1:5173",
 ]
+
+CORS_ALLOW_HEADERS = list(default_headers) + [
+    "x-user-name",
+    "x-user-role",
+]
+
+SECRET_KEY = os.getenv("DJANGO_SECRET_KEY", "cambia-esta-clave-en-produccion")
+JWT_EXP_MINUTES = int(os.getenv("JWT_EXP_MINUTES", "480"))  # Ej. 480 min = 8h; en prod puedes usar 30 o 60
+JWT_BLACKLIST_CACHE_PREFIX = "jwt_revoked:"
+

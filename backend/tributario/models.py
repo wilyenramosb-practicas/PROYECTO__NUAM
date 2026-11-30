@@ -1,4 +1,4 @@
-from mongoengine import Document, StringField, IntField, DateTimeField, ReferenceField, BooleanField, FloatField
+from mongoengine import Document, StringField, IntField, DateTimeField, ReferenceField, BooleanField, FloatField, DictField
 import datetime
 class CalificacionTributaria(Document):
     # --- Triple Clave Única ---
@@ -13,7 +13,8 @@ class CalificacionTributaria(Document):
     origen = StringField(default="", help_text="Origen nacional o extranjero")
     factor_actualizacion = FloatField(default=1.0, help_text="Factor de actualización monetaria")
     fuente_ingreso = StringField(default="Carga Masiva CSV", help_text="Fuente de origen del registro")
-
+    ultima_modificacion = StringField(default="Original", help_text="Marca o detalle de última modificación")
+    factores = DictField(default=dict)
     meta = {
         'collection': 'calificaciones_tributarias',
         'indexes': [
@@ -22,7 +23,6 @@ class CalificacionTributaria(Document):
     }
 
     def __str__(self):
-        return f"{self.instrumento} - {self.ejercicio} (Seq: {self.secuencia_evento})"
         return f"{self.instrumento} - {self.ejercicio} (Seq: {self.secuencia_evento})"
 
 class CargaArchivo(Document):
@@ -57,3 +57,18 @@ class UsuarioMongo(Document):
     fecha_creacion = DateTimeField(default=datetime.datetime.utcnow)
 
     meta = {'collection': 'usuarios'}
+
+class MovimientoAuditoria(Document):
+    fecha = DateTimeField(default=datetime.datetime.utcnow)
+    usuario = StringField(required = True, max_length=150)
+    rol = StringField(default="Desconocido", max_length=150)
+    accion = StringField(required = True, max_length=80)
+    detalle = StringField(required = True)
+
+    meta = {
+        'collection': 'movimientos_auditoria',
+        'ordering': ['-fecha']
+            }
+
+    def __str__(self):
+        return f"[{self.accion}] {self.usuario} ({self.rol}) - {self.detalle[:40]}"

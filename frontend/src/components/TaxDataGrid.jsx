@@ -1,12 +1,42 @@
-import React, { useState } from 'react';
+import React, { useState, useMemo } from 'react';
 import SiiFactorsModal from './SiiFactorsModal';
 
 export default function TaxDataGrid({ rows, onDeleteRow, onUpdateRow, isAuditor }) {
+  const [searchTerm, setSearchTerm] = useState('');
+  const [detailRow, setDetailRow] = useState(null);
+
   const [selectedRow, setSelectedRow] = useState(null);
   const [isSiiModalOpen, setIsSiiModalOpen] = useState(false);
-  
+
   const [rowToDelete, setRowToDelete] = useState(null);
   const [isDeleteModalOpen, setIsDeleteModalOpen] = useState(false);
+
+  const safeRows = Array.isArray(rows) ? rows : [];
+
+  const filteredRows = useMemo(() => {
+    const query = searchTerm.trim().toLowerCase();
+    if (!query) return safeRows;
+
+    return safeRows.filter((row) => {
+      const searchableText = [
+        row.ejercicio,
+        row.instrumento,
+        row.fecha_pago,
+        row.descripcion,
+        row.secuencia_evento,
+        row.isfut_isift,
+        row.origen,
+        row.fuente_ingreso,
+        row.ultima_modificacion,
+        row.ultimaModificacion
+      ]
+        .filter((val) => val !== undefined && val !== null)
+        .join(' ')
+        .toLowerCase();
+
+      return searchableText.includes(query);
+    });
+  }, [safeRows, searchTerm]);
 
   const handleOpenSiiModal = (row) => {
     setSelectedRow(row);
@@ -33,17 +63,29 @@ export default function TaxDataGrid({ rows, onDeleteRow, onUpdateRow, isAuditor 
 
   return (
     <div className="card shadow-sm border-0 rounded-3 overflow-hidden">
-      <div className="card-header bg-white py-3 border-bottom d-flex justify-content-between align-items-center">
+      <div className="card-header bg-white py-3 border-bottom d-flex flex-wrap justify-content-between align-items-center gap-3">
         <div>
           <h5 className="mb-0 h6 font-weight-bold text-dark">Grilla de Calificaciones Tributarias</h5>
           <small className="text-muted">
             {isAuditor ? 'Vista de Compliance (Solo Lectura)' : 'Visualización, modificación y eliminación de registros'}
           </small>
         </div>
-        <span className="badge bg-light text-dark border">
-          {rows.length} registros
-        </span>
+
+        <div className="d-flex align-items-center gap-2">
+          <input
+            type="search"
+            className="form-control form-control-sm"
+            style={{ minWidth: '250px' }}
+            placeholder="Buscar instrumento, secuencia, origen..."
+            value={searchTerm}
+            onChange={(e) => setSearchTerm(e.target.value)}
+          />
+          <span className="badge bg-light text-dark border">
+            {filteredRows.length} de {safeRows.length} registros
+          </span>
+        </div>
       </div>
+
       <div className="table-responsive">
         <table className="table table-hover align-middle mb-0 text-sm">
           <thead className="table-dark text-uppercase small">
@@ -61,8 +103,8 @@ export default function TaxDataGrid({ rows, onDeleteRow, onUpdateRow, isAuditor 
             </tr>
           </thead>
           <tbody>
-            {rows && rows.length > 0 ? (
-              rows.map((row, index) => (
+            {filteredRows.length > 0 ? (
+              filteredRows.map((row, index) => (
                 <tr key={row.id || index}>
                   <td className="px-3 font-weight-bold">{row.ejercicio}</td>
                   <td className="px-3 font-weight-bold text-naranja">{row.instrumento}</td>
@@ -90,13 +132,23 @@ export default function TaxDataGrid({ rows, onDeleteRow, onUpdateRow, isAuditor 
                     </span>
                   </td>
                   <td className="px-3 font-monospace small text-muted">
-                    {row.ultimaModificacion || 'Original'}
+                    {row.ultimaModificacion || row.ultima_modificacion ||'Original'}
                   </td>
                   <td className="px-3 text-center">
                     {isAuditor ? (
-                      <span className="badge bg-secondary text-white" style={{ fontSize: '10px' }}>
-                        🔒 Solo Lectura
-                      </span>
+                      <div className="d-flex align-items-center justify-content-center gap-1">
+                        <button
+                          type="button"
+                          onClick={() => setDetailRow(row)}
+                          className="btn btn-outline-dark btn-sm py-0 px-2"
+                          style={{ fontSize: '11px' }}
+                        >
+                          Ver detalle
+                        </button>
+                        <span className="badge bg-secondary text-white" style={{ fontSize: '10px' }}>
+                          🔒 Solo Lectura
+                        </span>
+                      </div>
                     ) : (
                       <div className="d-flex gap-1 justify-content-center">
                         <button 
@@ -121,13 +173,63 @@ export default function TaxDataGrid({ rows, onDeleteRow, onUpdateRow, isAuditor 
             ) : (
               <tr>
                 <td colSpan="10" className="text-center py-5 text-muted">
-                  No hay registros disponibles en la base de datos.
+                  {safeRows.length === 0
+                    ? 'No hay registros disponibles en la base de datos.'
+                    : 'No se encontraron registros que coincidan con la búsqueda.'}
                 </td>
               </tr>
             )}
           </tbody>
         </table>
       </div>
+
+      {/* MODAL DE LECTURA A FONDO PARA AUDITOR */}
+      {detailRow && (
+        <div className="modal show d-block fade" tabIndex="-1" style={{ backgroundColor: 'rgba(0,0,0,0.5)' }}>
+          <div className="modal-dialog modal-lg modal-dialog-centered modal-dialog-scrollable">
+            <div className="modal-content border-0 shadow-lg rounded-3">
+              <div className="modal-header bg-dark text-white py-2">
+                <h5 className="modal-title h6 font-weight-bold mb-0">
+                  Detalle de Calificación — {detailRow.instrumento}
+                </h5>
+                <button type="button" className="btn-close btn-close-white" onClick={() => setDetailRow(null)}></button>
+              </div>
+              <div className="modal-body p-4 small">
+                <div className="row g-2 mb-3">
+                  <div className="col-sm-4">
+                    <div className="p-2 bg-light border rounded">
+                      <div className="text-muted">Ejercicio</div>
+                      <div className="fw-bold">{detailRow.ejercicio || '-'}</div>
+                    </div>
+                  </div>
+                  <div className="col-sm-4">
+                    <div className="p-2 bg-light border rounded">
+                      <div className="text-muted">Secuencia Evento</div>
+                      <div className="fw-bold">{detailRow.secuencia_evento ?? '-'}</div>
+                    </div>
+                  </div>
+                  <div className="col-sm-4">
+                    <div className="p-2 bg-light border rounded">
+                      <div className="text-muted">Última Modificación</div>
+                      <div className="fw-bold font-monospace">{detailRow.ultima_modificacion || detailRow.ultimaModificacion || 'Original'}</div>
+                    </div>
+                  </div>
+                </div>
+
+                <div className="fw-bold mb-1">Campos y Factores del Registro</div>
+                <pre className="bg-light p-3 rounded border mb-0" style={{ maxHeight: '320px' }}>
+                  {JSON.stringify(detailRow, null, 2)}
+                </pre>
+              </div>
+              <div className="modal-footer bg-light py-2">
+                <button type="button" className="btn btn-secondary btn-sm px-3" onClick={() => setDetailRow(null)}>
+                  Cerrar
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
 
       <SiiFactorsModal
         isOpen={isSiiModalOpen}
