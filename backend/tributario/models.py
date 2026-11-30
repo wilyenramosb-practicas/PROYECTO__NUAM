@@ -1,4 +1,4 @@
-from mongoengine import Document, StringField, IntField, DateTimeField, ReferenceField, BooleanField, FloatField
+from mongoengine import Document, StringField, IntField, DateTimeField, ReferenceField, BooleanField, FloatField, DictField
 import datetime
 class CalificacionTributaria(Document):
     # --- Triple Clave Única ---
@@ -14,7 +14,7 @@ class CalificacionTributaria(Document):
     factor_actualizacion = FloatField(default=1.0, help_text="Factor de actualización monetaria")
     fuente_ingreso = StringField(default="Carga Masiva CSV", help_text="Fuente de origen del registro")
     ultima_modificacion = StringField(default="Original", help_text="Marca o detalle de última modificación")
-
+    factores = DictField(default=dict)
     meta = {
         'collection': 'calificaciones_tributarias',
         'indexes': [

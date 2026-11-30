@@ -15,8 +15,11 @@ import jwt
 from django.conf import settings
 from django.contrib.auth.hashers import check_password, identify_hasher, make_password
 
-MAX_INTENTOS = 3
-TIEMPO_BLOQUEO_SEG = 300
+MAX_INTENTOS = int(getattr(settings, "LOGIN_MAX_INTENTOS", 3))
+TIEMPO_BLOQUEO_SEG = int(getattr(settings, "LOGIN_BLOQUEO_SEG", 300))
+JWT_EXP_MINUTES = int(getattr(settings, "JWT_EXP_MINUTES", 480))
+JWT_BLACKLIST_PREFIX = getattr(settings, "JWT_BLACKLIST_CACHE_PREFIX", "jwt_revoked:")
+JWT_ENFORCE_AUTH = bool(getattr(settings, "JWT_ENFORCE_AUTH", True))
 
 
 class EsAdmin(BasePermission):
@@ -24,38 +27,90 @@ class EsAdmin(BasePermission):
         return True
 
 
+def _extraer_token_crudo(request):
+    auth_header = (request.headers.get("Authorization") or "").strip()
+    if not auth_header:
+        return None
+    partes = auth_header.split(" ", 1)
+    if len(partes) == 2 and partes[0].lower() in ("bearer", "token"):
+        return partes[1].strip() or None
+    return partes[0].strip() or None
+
+
 def _generar_token_jwt(sub, username, rol):
     ahora = datetime.datetime.now(datetime.timezone.utc)
+    exp_dt = ahora + datetime.timedelta(minutes=JWT_EXP_MINUTES)
     payload = {
         "sub": str(sub),
         "username": username,
         "rol": rol,
         "iat": int(ahora.timestamp()),
-        "exp": int((ahora + datetime.timedelta(hours=8)).timestamp()),
+        "exp": int(exp_dt.timestamp()),
     }
     return jwt.encode(payload, settings.SECRET_KEY, algorithm="HS256")
 
 
 def _decodificar_token(request):
-    auth_header = request.headers.get("Authorization", "").strip()
-    if not auth_header:
-        return None
-
-    partes = auth_header.split(" ", 1)
-    token = (
-        partes[1].strip()
-        if len(partes) == 2 and partes[0].lower() in ("bearer", "token")
-        else partes[0].strip()
-    )
+    token = _extraer_token_crudo(request)
     if not token:
         return None
-
+    if cache.get(f"{JWT_BLACKLIST_PREFIX}{token}"):
+        return None
     try:
         return jwt.decode(token, settings.SECRET_KEY, algorithms=["HS256"])
+    except (jwt.ExpiredSignatureError, jwt.InvalidTokenError):
+        return None
+
+
+def _requerir_roles(request, roles_permitidos):
+    token = _extraer_token_crudo(request)
+
+    if not token:
+        if not JWT_ENFORCE_AUTH:
+            usuario, rol = _resolver_actor_headers(request)
+            claims_fallback = {"username": usuario, "rol": rol}
+            rol_norm = rol.strip().lower()
+            permitidos_norm = {str(r).strip().lower() for r in roles_permitidos}
+            if rol_norm not in permitidos_norm:
+                return None, Response(
+                    {"error": "No tienes permisos suficientes para realizar esta acción."},
+                    status=status.HTTP_403_FORBIDDEN,
+                )
+            return claims_fallback, None
+
+        return None, Response(
+            {"error": "Autenticación requerida. Envía un token Bearer válido."},
+            status=status.HTTP_401_UNAUTHORIZED,
+        )
+
+    if cache.get(f"{JWT_BLACKLIST_PREFIX}{token}"):
+        return None, Response(
+            {"error": "El token ha sido revocado. Inicia sesión nuevamente."},
+            status=status.HTTP_401_UNAUTHORIZED,
+        )
+
+    try:
+        claims = jwt.decode(token, settings.SECRET_KEY, algorithms=["HS256"])
     except jwt.ExpiredSignatureError:
-        return None
+        return None, Response(
+            {"error": "El token JWT ha expirado."},
+            status=status.HTTP_401_UNAUTHORIZED,
+        )
     except jwt.InvalidTokenError:
-        return None
+        return None, Response(
+            {"error": "Token JWT inválido."},
+            status=status.HTTP_401_UNAUTHORIZED,
+        )
+
+    rol_actual = str(claims.get("rol") or "").strip().lower()
+    permitidos_norm = {str(r).strip().lower() for r in roles_permitidos}
+    if rol_actual not in permitidos_norm:
+        return None, Response(
+            {"error": "No tienes permisos suficientes para realizar esta acción."},
+            status=status.HTTP_403_FORBIDDEN,
+        )
+
+    return claims, None
 
 
 def _es_password_hasheada(valor: str) -> bool:
@@ -83,14 +138,7 @@ def _verificar_password(password_ingresada: str, password_guardada: str) -> bool
     return password_ingresada == password_guardada
 
 
-def _resolver_actor(request):
-    claims = _decodificar_token(request)
-    if claims:
-        usuario_jwt = str(claims.get("username") or "").strip()
-        rol_jwt = str(claims.get("rol") or "").strip()
-        if usuario_jwt:
-            return usuario_jwt, rol_jwt or "Corredor"
-
+def _resolver_actor_headers(request):
     usuario = (
         request.headers.get("X-User-Name")
         or request.headers.get("X-Usuario")
@@ -106,6 +154,17 @@ def _resolver_actor(request):
         or "Corredor"
     )
     return str(usuario).strip() or "sistema", str(rol).strip() or "Corredor"
+
+
+def _resolver_actor(request):
+    claims = _decodificar_token(request)
+    if claims:
+        usuario_jwt = str(claims.get("username") or "").strip()
+        rol_jwt = str(claims.get("rol") or "").strip()
+        if usuario_jwt:
+            return usuario_jwt, rol_jwt or "Corredor"
+
+    return _resolver_actor_headers(request)
 
 
 def _registrar_auditoria(request, accion, detalle, usuario_override=None, rol_override=None):
@@ -152,15 +211,18 @@ class LoginApiView(APIView):
                 status=status.HTTP_429_TOO_MANY_REQUESTS,
             )
 
-        if usuario_ingresado == "admin" and contrasena_ingresada == "admin123":
+        admin_user = getattr(settings, "ADMIN_FALLBACK_USERNAME", "admin")
+        admin_pass = getattr(settings, "ADMIN_FALLBACK_PASSWORD", "admin123")
+
+        if usuario_ingresado == admin_user and contrasena_ingresada == admin_pass:
             cache.delete(clave_intentos)
             cache.delete(clave_bloqueo)
-            token_jwt = _generar_token_jwt("admin", "admin", "Administrador")
+            token_jwt = _generar_token_jwt("admin", admin_user, "Administrador")
             return Response(
                 {
                     "mensaje": "Login exitoso",
                     "token": token_jwt,
-                    "usuario": "admin",
+                    "usuario": admin_user,
                     "role": "Administrador",
                     "rol": "Administrador",
                 },
@@ -232,6 +294,10 @@ class RegistrarUsuarioApiView(APIView):
     permission_classes = [AllowAny]
 
     def get(self, request):
+        _, err_resp = _requerir_roles(request, {"Administrador"})
+        if err_resp:
+            return err_resp
+
         usuarios = UsuarioMongo.objects()
         data = []
         for u in usuarios:
@@ -250,6 +316,10 @@ class RegistrarUsuarioApiView(APIView):
         return Response(data, status=status.HTTP_200_OK)
 
     def post(self, request):
+        claims, err_resp = _requerir_roles(request, {"Administrador"})
+        if err_resp:
+            return err_resp
+
         password_raw = (
             request.data.get("password") or request.data.get("contraseña") or ""
         )
@@ -277,6 +347,8 @@ class RegistrarUsuarioApiView(APIView):
             request,
             "CREACION_USUARIO",
             f"Usuario '{nuevo_usuario.username}' creado con rol {nuevo_usuario.role}",
+            usuario_override=claims.get("username"),
+            rol_override=claims.get("rol"),
         )
 
         return Response(
@@ -298,6 +370,22 @@ class LogoutApiView(APIView):
     permission_classes = [AllowAny]
 
     def post(self, request):
+        token = _extraer_token_crudo(request)
+        if token:
+            try:
+                claims = jwt.decode(
+                    token,
+                    settings.SECRET_KEY,
+                    algorithms=["HS256"],
+                    options={"verify_exp": False},
+                )
+                exp_ts = claims.get("exp")
+                ahora_ts = int(datetime.datetime.now(datetime.timezone.utc).timestamp())
+                ttl = max(int(exp_ts) - ahora_ts, 1) if exp_ts else JWT_EXP_MINUTES * 60
+                cache.set(f"{JWT_BLACKLIST_PREFIX}{token}", True, timeout=ttl)
+            except jwt.InvalidTokenError:
+                pass
+
         return Response(
             {"mensaje": "Sesión cerrada exitosamente."},
             status=status.HTTP_200_OK,
@@ -309,6 +397,10 @@ class AdminUserDetailView(APIView):
     permission_classes = [AllowAny]
 
     def put(self, request, pk):
+        claims, err_resp = _requerir_roles(request, {"Administrador"})
+        if err_resp:
+            return err_resp
+
         try:
             usuario = UsuarioMongo.objects(username=pk).first()
             if not usuario:
@@ -337,6 +429,8 @@ class AdminUserDetailView(APIView):
                 request,
                 "MODIFICACION_USUARIO",
                 f"Usuario '{usuario.username}' actualizado (rol: {usuario.role}, activo: {usuario.is_active})",
+                usuario_override=claims.get("username"),
+                rol_override=claims.get("rol"),
             )
 
             return Response({
@@ -359,6 +453,10 @@ class AdminUserDetailView(APIView):
         return self.put(request, pk)
 
     def delete(self, request, pk):
+        claims, err_resp = _requerir_roles(request, {"Administrador"})
+        if err_resp:
+            return err_resp
+
         try:
             usuario = UsuarioMongo.objects(username=pk).first() or UsuarioMongo.objects(id=pk).first()
             if not usuario:
@@ -369,6 +467,8 @@ class AdminUserDetailView(APIView):
                 request,
                 "ELIMINACION_USUARIO",
                 f"Usuario '{username_eliminado}' eliminado",
+                usuario_override=claims.get("username"),
+                rol_override=claims.get("rol"),
             )
             return Response({"mensaje": "Usuario eliminado"}, status=status.HTTP_200_OK)
         except NotFound:
@@ -382,6 +482,10 @@ class CalificacionApiView(APIView):
     permission_classes = [AllowAny]
 
     def get(self, request):
+        _, err_resp = _requerir_roles(request, {"Corredor", "Auditor", "Administrador"})
+        if err_resp:
+            return err_resp
+
         try:
             registros = CalificacionTributaria.objects.all()
             data = []
@@ -398,42 +502,87 @@ class CalificacionApiView(APIView):
                     "factor_actualizacion": getattr(r, "factor_actualizacion", 1.0),
                     "fuente_ingreso": getattr(r, "fuente_ingreso", "Carga Masiva CSV"),
                     "ultima_modificacion": getattr(r, "ultima_modificacion", "Original"),
+                    "factores": getattr(r, "factores", {})
                 })
             return Response(data, status=status.HTTP_200_OK)
         except Exception as e:
             return Response({"error": str(e)}, status=status.HTTP_400_BAD_REQUEST)
 
     def post(self, request):
-        if _es_auditor(request):
-            return Response(
-                {"error": "El rol Auditor tiene acceso exclusivo de solo lectura."},
-                status=status.HTTP_403_FORBIDDEN,
-            )
+        claims, err_resp = _requerir_roles(request, {"Corredor"})
+        if err_resp:
+            return err_resp
 
         datos = request.data
         is_many = isinstance(datos, list)
 
-        serializer = SerializerCalificacion(data=datos, many=is_many)
+        if is_many:
+            guardados = []
+            rechazados = []
 
+            for idx, fila in enumerate(datos):
+                row_serializer = SerializerCalificacion(data=fila)
+                if row_serializer.is_valid():
+                    obj = row_serializer.save()
+                    guardados.append(str(getattr(obj, "id", idx)))
+                else:
+                    rechazados.append({
+                        "fila": idx + 1,
+                        "errores": row_serializer.errors,
+                    })
+
+            _registrar_auditoria(
+                request,
+                "CARGA_MASIVA_CSV",
+                f"Carga masiva: {len(guardados)} guardados, {len(rechazados)} rechazados de {len(datos)} filas.",
+                usuario_override=claims.get("username"),
+                rol_override=claims.get("rol"),
+            )
+
+            if rechazados and guardados:
+                return Response(
+                    {
+                        "mensaje": "Carga masiva procesada con errores parciales.",
+                        "guardados_count": len(guardados),
+                        "rechazados_count": len(rechazados),
+                        "rechazados": rechazados,
+                    },
+                    status=status.HTTP_207_MULTI_STATUS,
+                )
+
+            if rechazados and not guardados:
+                return Response(
+                    {
+                        "mensaje": "Ningún registro del lote fue válido.",
+                        "guardados_count": 0,
+                        "rechazados_count": len(rechazados),
+                        "rechazados": rechazados,
+                    },
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+            return Response(
+                {
+                    "mensaje": "¡Guardado con éxito!",
+                    "guardados_count": len(guardados),
+                    "rechazados_count": 0,
+                },
+                status=status.HTTP_201_CREATED,
+            )
+
+        serializer = SerializerCalificacion(data=datos)
         if serializer.is_valid():
             guardado = serializer.save()
-            if is_many:
-                cantidad = len(guardado) if isinstance(guardado, list) else len(datos)
-                _registrar_auditoria(
-                    request,
-                    "CARGA_MASIVA_CSV",
-                    f"Carga masiva procesada ({cantidad} calificación(es))",
-                )
-            else:
-                inst = getattr(guardado, "instrumento", datos.get("instrumento", "-"))
-                ejer = getattr(guardado, "ejercicio", datos.get("ejercicio", "-"))
-                sec = getattr(guardado, "secuencia_evento", datos.get("secuencia_evento", "-"))
-                _registrar_auditoria(
-                    request,
-                    "CREACION_MANUAL",
-                    f"Instrumento {inst} | Ejercicio {ejer} | Sec. {sec}",
-                )
-
+            inst = getattr(guardado, "instrumento", datos.get("instrumento", "-"))
+            ejer = getattr(guardado, "ejercicio", datos.get("ejercicio", "-"))
+            sec = getattr(guardado, "secuencia_evento", datos.get("secuencia_evento", "-"))
+            _registrar_auditoria(
+                request,
+                "CREACION_MANUAL",
+                f"Instrumento {inst} | Ejercicio {ejer} | Sec. {sec}",
+                usuario_override=claims.get("username"),
+                rol_override=claims.get("rol"),
+            )
             return Response({"mensaje": "¡Guardado con éxito!"}, status=status.HTTP_201_CREATED)
 
         print("❌ ERROR 400 DETALLADO EN EL SERIALIZADOR:", serializer.errors)
@@ -445,6 +594,10 @@ class DetalleCalificacionApiView(APIView):
     permission_classes = [AllowAny]
 
     def get(self, request, id):
+        _, err_resp = _requerir_roles(request, {"Corredor", "Auditor", "Administrador"})
+        if err_resp:
+            return err_resp
+
         try:
             registro = CalificacionTributaria.objects.get(id=id)
             serializer = SerializerCalificacion(registro)
@@ -453,11 +606,9 @@ class DetalleCalificacionApiView(APIView):
             raise NotFound("No se encontró el registro con el ID proporcionado.")
 
     def put(self, request, id):
-        if _es_auditor(request):
-            return Response(
-                {"error": "El rol Auditor tiene acceso exclusivo de solo lectura."},
-                status=status.HTTP_403_FORBIDDEN,
-            )
+        claims, err_resp = _requerir_roles(request, {"Corredor"})
+        if err_resp:
+            return err_resp
 
         try:
             registro = CalificacionTributaria.objects.get(id=id)
@@ -469,6 +620,8 @@ class DetalleCalificacionApiView(APIView):
                     request,
                     "MODIFICACION_CALIFICACION",
                     f"Modificado instrumento {actualizado.instrumento} (Ejercicio {actualizado.ejercicio}, Seq. {actualizado.secuencia_evento})",
+                    usuario_override=claims.get("username"),
+                    rol_override=claims.get("rol"),
                 )
                 return Response({
                     "mensaje": "Calificación tributaria modificada",
@@ -483,11 +636,9 @@ class DetalleCalificacionApiView(APIView):
         return self.put(request, id)
 
     def delete(self, request, id):
-        if _es_auditor(request):
-            return Response(
-                {"error": "El rol Auditor tiene acceso exclusivo de solo lectura."},
-                status=status.HTTP_403_FORBIDDEN,
-            )
+        claims, err_resp = _requerir_roles(request, {"Corredor"})
+        if err_resp:
+            return err_resp
 
         try:
             registro = CalificacionTributaria.objects.get(id=id)
@@ -497,6 +648,8 @@ class DetalleCalificacionApiView(APIView):
                 request,
                 "ELIMINACION_CALIFICACION",
                 detalle_Elim,
+                usuario_override=claims.get("username"),
+                rol_override=claims.get("rol"),
             )
             return Response({
                 "mensaje": "Calificación tributaria eliminada correctamente",
@@ -510,6 +663,10 @@ class BitacoraAuditoriaView(APIView):
     permission_classes = [AllowAny]
 
     def get(self, request):
+        _, err_resp = _requerir_roles(request, {"Auditor", "Administrador"})
+        if err_resp:
+            return err_resp
+
         movimientos = MovimientoAuditoria.objects.order_by("-fecha")[:100]
         serializer = SerializerMovimientoAuditoria(movimientos, many=True)
         return Response(serializer.data, status=status.HTTP_200_OK)
