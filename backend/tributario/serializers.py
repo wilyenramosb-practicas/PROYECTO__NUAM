@@ -2,7 +2,7 @@ import datetime
 import re
 from django.contrib.auth.hashers import identify_hasher, make_password
 from rest_framework import serializers
-from .models import CalificacionTributaria, UsuarioMongo, MovimientoAuditoria
+from .models import CalificacionTributaria, MovimientoAuditoria, UsuarioMongo
 
 FACTORES_8_A_16_KEYS = {
     "factor_08", "factor_09", "factor_10",
@@ -40,11 +40,11 @@ def validar_suma_factores_8_16(factores_dict):
 
 
 class SerializerCalificacion(serializers.Serializer):
+    id = serializers.CharField(read_only=True)
     ejercicio = serializers.IntegerField(required=True, help_text="Año o ejercicio tributario")
-    instrumento = serializers.CharField(required=True, max_length=100, help_text="Nombre o codigo de ingreso")
-    secuencia_evento = serializers.IntegerField(required=True, help_text="Numero de secuencia del evento")
+    instrumento = serializers.CharField(required=True, max_length=100, help_text="Nombre o código de ingreso")
+    secuencia_evento = serializers.IntegerField(required=True, help_text="Número de secuencia del evento")
 
-    # Campos opcionales que envía el frontend
     fecha_pago = serializers.CharField(required=False, allow_blank=True, default="")
     descripcion = serializers.CharField(required=False, allow_blank=True, default="")
     isfut_isift = serializers.CharField(required=False, allow_blank=True, default="")
@@ -89,8 +89,6 @@ class SerializerCalificacion(serializers.Serializer):
                 instrumento=instrumento,
                 secuencia_evento=secuencia_evento,
             )
-
-            # Si estamos editando un registro existente, excluimos su propio ID
             if self.instance is not None:
                 query = query.filter(id__ne=self.instance.id)
 
@@ -101,34 +99,10 @@ class SerializerCalificacion(serializers.Serializer):
 
         return data
 
-    def create(self, validated_data):
-        # Si validated_data es una lista (por la carga masiva many=True)
-        if isinstance(validated_data, list):
-            resultados = []
-            for item in validated_data:
-                ejercicio = item.get("ejercicio")
-                instrumento = item.get("instrumento")
-                secuencia_evento = item.get("secuencia_evento")
-
-                obj = CalificacionTributaria.objects(
-                    ejercicio=ejercicio,
-                    instrumento=instrumento,
-                    secuencia_evento=secuencia_evento,
-                ).first()
-
-                if obj:
-                    for key, value in item.items():
-                        setattr(obj, key, value)
-                    obj.save()
-                    resultados.append(obj)
-                else:
-                    resultados.append(CalificacionTributaria(**item).save())
-            return resultados
-
-        # Si es un solo registro individual
-        ejercicio = validated_data.get("ejercicio")
-        instrumento = validated_data.get("instrumento")
-        secuencia_evento = validated_data.get("secuencia_evento")
+    def _upsert_registro(self, item):
+        ejercicio = item.get("ejercicio")
+        instrumento = item.get("instrumento")
+        secuencia_evento = item.get("secuencia_evento")
 
         obj = CalificacionTributaria.objects(
             ejercicio=ejercicio,
@@ -137,17 +111,21 @@ class SerializerCalificacion(serializers.Serializer):
         ).first()
 
         if obj:
-            for key, value in validated_data.items():
+            for key, value in item.items():
                 setattr(obj, key, value)
             obj.save()
             return obj
-        else:
-            return CalificacionTributaria(**validated_data).save()
+        return CalificacionTributaria(**item).save()
+
+    def create(self, validated_data):
+        if isinstance(validated_data, list):
+            return [self._upsert_registro(item) for item in validated_data]
+        return self._upsert_registro(validated_data)
 
     def update(self, instance, validated_data):
         for key, value in validated_data.items():
             setattr(instance, key, value)
-        if "ultima_modificacion" not in validated_data or not validated_data["ultima_modificacion"]:
+        if not validated_data.get("ultima_modificacion"):
             instance.ultima_modificacion = datetime.datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S")
         instance.save()
         return instance

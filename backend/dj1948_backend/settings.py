@@ -10,26 +10,39 @@ For the full list of settings and their values, see
 https://docs.djangoproject.com/en/6.1/ref/settings/
 """
 
+import os
 from pathlib import Path
+from corsheaders.defaults import default_headers
+from mongoengine import connect
 
 # Build paths inside the project like this: BASE_DIR / 'subdir'.
 BASE_DIR = Path(__file__).resolve().parent.parent
 
 
-# Quick-start development settings - unsuitable for production
-# See https://docs.djangoproject.com/en/6.1/howto/deployment/checklist/
+def _env_bool(name: str, default: bool = False) -> bool:
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() in ("1", "true", "yes", "on")
 
-# SECURITY WARNING: keep the secret key used in production secret!
-SECRET_KEY = 'django-insecure-(h+s6_zlm#il-tn9w(+9a6$*@&cqciv6y0m+z3!gqnwscx95dh'
+
+def _env_int(name: str, default: int) -> int:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    return int(raw.strip())
+
 
 # SECURITY WARNING: don't run with debug turned on in production!
-DEBUG = True
+DEBUG = _env_bool("DJANGO_DEBUG", True)
 
-ALLOWED_HOSTS = []
-
+ALLOWED_HOSTS = [
+    h.strip()
+    for h in os.getenv("DJANGO_ALLOWED_HOSTS", "localhost,127.0.0.1,backend").split(",")
+    if h.strip()
+]
 
 # Application definition
-
 INSTALLED_APPS = [
     'django.contrib.admin',
     'django.contrib.auth',
@@ -39,7 +52,8 @@ INSTALLED_APPS = [
     'django.contrib.staticfiles',
     'tributario',
     'rest_framework',
-    'corsheaders'
+    'corsheaders',
+    'drf_spectacular',
 ]
 
 MIDDLEWARE = [
@@ -72,14 +86,7 @@ TEMPLATES = [
 
 WSGI_APPLICATION = 'dj1948_backend.wsgi.application'
 
-
-# Database
-# https://docs.djangoproject.com/en/6.1/ref/settings/#databases
-
-
 # Password validation
-# https://docs.djangoproject.com/en/6.1/ref/settings/#auth-password-validators
-
 AUTH_PASSWORD_VALIDATORS = [
     {
         'NAME': 'django.contrib.auth.password_validation.UserAttributeSimilarityValidator',
@@ -95,72 +102,103 @@ AUTH_PASSWORD_VALIDATORS = [
     },
 ]
 
-
 # Internationalization
-# https://docs.djangoproject.com/en/6.1/topics/i18n/
-
 LANGUAGE_CODE = 'es'
-
 TIME_ZONE = 'UTC'
-
 USE_I18N = True
-
 USE_TZ = True
 
-
-# Static files (CSS, JavaScript, Images)
-# https://docs.djangoproject.com/en/6.1/howto/static-files/
-
+# Static files
 STATIC_URL = 'static/'
 
-
 # Email
-# https://docs.djangoproject.com/en/6.1/topics/email/#topic-email-configuration
-
 MAILERS = {
     'default': {
         'BACKEND': 'django.core.mail.backends.console.EmailBackend',
     },
 }
+
 DEFAULT_AUTO_FIELD = 'django.db.models.BigAutoField'
-from mongoengine import connect
-import os
 
 # Conexión nativa a MongoDB (usa MONGO_URI de Docker si existe, o cae a localhost en local)
-mongo_uri = os.environ.get("MONGO_URI")
-
+mongo_uri = os.getenv("MONGO_URI", "").strip()
 if mongo_uri:
-    connect(host=mongo_uri)
+    connect(host=mongo_uri, alias="default")
 else:
     connect(
         db="nuam_dj1948",
         host="localhost",
         port=27017,
+        alias="default",
     )
 
+# DRF: sin SessionAuthentication por defecto para evitar exigencia CSRF en vistas nuevas
 REST_FRAMEWORK = {
-    'DEFAULT_AUTHENTICATION_CLASSES': [
-        'rest_framework.authentication.SessionAuthentication',
-        # Elimina o comenta 'rest_framework.authentication.TokenAuthentication' de aquí si lo tienes listado
-    ],
+    'DEFAULT_AUTHENTICATION_CLASSES': [],
     'DEFAULT_PERMISSION_CLASSES': [
         'rest_framework.permissions.AllowAny',
-    ]
+    ],
+    'DEFAULT_SCHEMA_CLASS': 'drf_spectacular.openapi.AutoSchema'
 }
 
-from corsheaders.defaults import default_headers
+SECRET_KEY = os.getenv(
+    "DJANGO_SECRET_KEY",
+    "django-insecure-(h+s6_zlm#il-tn9w(+9a6$*@&cqciv6y0m+z3!gqnwscx95dh",
+)
+
+# Fallback admin SOLO para desarrollo local
+ALLOW_ADMIN_FALLBACK = _env_bool("ALLOW_ADMIN_FALLBACK", False)
+ADMIN_FALLBACK_USERNAME = os.getenv("ADMIN_FALLBACK_USERNAME", "admin")
+ADMIN_FALLBACK_PASSWORD = os.getenv("ADMIN_FALLBACK_PASSWORD", "")
+
+# JWT Access + Refresh (alineado con views.py)
+_raw_access_min = os.getenv("JWT_ACCESS_EXP_MINUTES")
+if _raw_access_min is not None and _raw_access_min.strip():
+    _jwt_access_minutes = int(_raw_access_min.strip())
+else:
+    _jwt_access_minutes = _env_int("JWT_EXP_MINUTES", 480)
+
+JWT_ACCESS_EXP_MINUTES = _jwt_access_minutes
+JWT_EXP_MINUTES = _jwt_access_minutes
+JWT_REFRESH_EXP_DAYS = _env_int("JWT_REFRESH_EXP_DAYS", 7)
+JWT_BLACKLIST_CACHE_PREFIX = os.getenv("JWT_BLACKLIST_CACHE_PREFIX", "jwt_revoked:")
+JWT_ENFORCE_AUTH = _env_bool("JWT_ENFORCE_AUTH", True)
+
+# Cookie persistente para Refresh Token / sesión
+REFRESH_COOKIE_NAME = os.getenv("REFRESH_COOKIE_NAME", "nuam_refresh_token")
+REFRESH_COOKIE_PATH = os.getenv("REFRESH_COOKIE_PATH", "/")
+REFRESH_COOKIE_SECURE = _env_bool("REFRESH_COOKIE_SECURE", not DEBUG)
+REFRESH_COOKIE_SAMESITE = os.getenv("REFRESH_COOKIE_SAMESITE", "Lax")
 
 CORS_ALLOWED_ORIGINS = [
-    "http://localhost:5173",
-    "http://127.0.0.1:5173",
+    o.strip()
+    for o in os.getenv(
+        "CORS_ALLOWED_ORIGINS",
+        "http://localhost:5173,http://127.0.0.1:5173",
+    ).split(",")
+    if o.strip()
 ]
-
+CORS_ALLOW_CREDENTIALS = _env_bool("CORS_ALLOW_CREDENTIALS", True)
 CORS_ALLOW_HEADERS = list(default_headers) + [
     "x-user-name",
     "x-user-role",
 ]
 
-SECRET_KEY = os.getenv("DJANGO_SECRET_KEY", "cambia-esta-clave-en-produccion")
-JWT_EXP_MINUTES = int(os.getenv("JWT_EXP_MINUTES", "480"))  # Ej. 480 min = 8h; en prod puedes usar 30 o 60
-JWT_BLACKLIST_CACHE_PREFIX = "jwt_revoked:"
-
+SPECTACULAR_SETTINGS = {
+    "TITLE": "NUAM DJ1948 API",
+    "DESCRIPTION": "API REST para calificaciones tributarias DJ1948, autenticación JWT con cookie HttpOnly y auditoría.",
+    "VERSION": "1.0.0",
+    "SERVE_INCLUDE_SCHEMA": False,
+    "COMPONENT_SPLIT_REQUEST": True,
+    "COMPONENTS": {
+        "securitySchemes": {
+            "BearerAuth": {
+                "type": "http",
+                "scheme": "bearer",
+                "bearerFormat": "JWT",
+                "description": "Pega tu access token JWT (Swagger antepone 'Bearer ' automáticamente).",
+            }
+        }
+    },
+    "SECURITY": [{"BearerAuth": []}],
+}

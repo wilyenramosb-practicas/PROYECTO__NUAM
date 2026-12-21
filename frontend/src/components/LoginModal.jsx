@@ -24,23 +24,36 @@ export default function LoginModal({ onLogin }) {
     setError(null);
     setLoading(true);
 
+    const usuarioLimpio = username.trim();
+
     try {
-      // Petición real al backend de Django
-      const data = await loginApi({ username, password });
+      // La cookie HttpOnly persistente (nuam_refresh_token) viaja vía credentials: 'include'
+      const data = await loginApi({ username: usuarioLimpio, password });
 
       setBloqueado(false);
 
-      // Guardamos el token en el navegador para autenticar peticiones futuras
-      sessionStorage.setItem('token', data.token);
+      const accessToken = data?.access_token || data?.token || '';
+      const usuarioFinal = data?.usuario || data?.username || usuarioLimpio;
+      const rolFinal = data?.rol || data?.role || 'Corredor';
 
-      // Iniciamos sesión pasando los datos reales devueltos por Django
+      if (accessToken) {
+        try {
+          sessionStorage.setItem('token', accessToken);
+        } catch {
+          // Ignorar si el navegador bloquea storage
+        }
+      }
+
       onLogin({
-              ...data,
-              nombre: data.nombre || data.usuario || data.username || credentials.username,
-              usuario: data.usuario || data.username || username,
-              rol: data.rol || data.role || 'Corredor',
-              token: data.token,
-            });
+        ...data,
+        nombre: data?.nombre || usuarioFinal,
+        usuario: usuarioFinal,
+        username: data?.username || usuarioFinal,
+        rol: rolFinal,
+        role: rolFinal,
+        token: accessToken,
+        access_token: accessToken,
+      });
     } catch (err) {
       const info = err?.data;
 
@@ -50,21 +63,22 @@ export default function LoginModal({ onLogin }) {
           mensaje:
             info?.error ||
             'Demasiados intentos fallidos. Cuenta bloqueada temporalmente.',
-          tipo: 'danger'
+          tipo: 'danger',
         });
       } else if (info?.desactivado || err?.status === 403) {
         setError({
           mensaje:
             info?.error ||
             'Esta cuenta se encuentra desactivada. Contacta al administrador.',
-          tipo: 'warning'
+          tipo: 'warning',
         });
       } else {
         setError({
           mensaje:
             info?.error ||
-            'Credenciales incorrectas o error de conexión con el servidor',
-          tipo: 'warning'
+            err?.message ||
+            'Credenciales incorrectas o error de conexión con el servidor.',
+          tipo: 'warning',
         });
       }
     } finally {
@@ -77,16 +91,18 @@ export default function LoginModal({ onLogin }) {
       <div className="modal-dialog modal-dialog-centered">
         <div className="modal-content border-0 shadow-lg rounded-4 overflow-hidden">
           <div className="modal-header bg-dark text-white py-4 text-center d-block">
-            <div className="bg-naranja rounded-3 d-inline-flex align-items-center justify-content-center font-weight-bold fs-3 text-white mb-2 shadow-sm" style={{ width: '50px', height: '50px' }}>
+            <div
+              className="bg-naranja rounded-3 d-inline-flex align-items-center justify-content-center font-weight-bold fs-3 text-white mb-2 shadow-sm"
+              style={{ width: '50px', height: '50px' }}
+            >
               N
             </div>
             <h4 className="modal-title h5 font-weight-bold mb-0">Nuam</h4>
-            <small className="text-white-50">Autenticacion</small>
+            <small className="text-white-50">Autenticación</small>
           </div>
-          
+
           <form onSubmit={handleLoginSubmit}>
             <div className="modal-body p-4 bg-light">
-              
               {error && (
                 <div className={`alert alert-${error.tipo} py-2 small mb-3`} role="alert">
                   {error.mensaje}

@@ -1,672 +1,707 @@
-from rest_framework.views import APIView
-from rest_framework.response import Response
-from rest_framework import status
-from .serializers import (
-    SerializerCalificacion,
-    AdminUserSerializer,
-    SerializerMovimientoAuditoria,
-)
-from rest_framework.permissions import AllowAny, BasePermission
-from rest_framework.exceptions import NotFound
-from .models import CalificacionTributaria, UsuarioMongo, MovimientoAuditoria
-from django.core.cache import cache
 import datetime
+import hashlib
+import os
+import re
+import uuid
 import jwt
+
 from django.conf import settings
-from django.contrib.auth.hashers import check_password, identify_hasher, make_password
+from django.contrib.auth.hashers import check_password, make_password
+from django.utils import timezone
+from mongoengine.errors import DoesNotExist, ValidationError
+from rest_framework import status
+from rest_framework.authentication import BaseAuthentication
+from rest_framework.exceptions import AuthenticationFailed
+from rest_framework.permissions import AllowAny
+from rest_framework.response import Response
+from rest_framework.views import APIView
 
-MAX_INTENTOS = int(getattr(settings, "LOGIN_MAX_INTENTOS", 3))
-TIEMPO_BLOQUEO_SEG = int(getattr(settings, "LOGIN_BLOQUEO_SEG", 300))
-JWT_EXP_MINUTES = int(getattr(settings, "JWT_EXP_MINUTES", 480))
-JWT_BLACKLIST_PREFIX = getattr(settings, "JWT_BLACKLIST_CACHE_PREFIX", "jwt_revoked:")
-JWT_ENFORCE_AUTH = bool(getattr(settings, "JWT_ENFORCE_AUTH", True))
+from .models import (
+    CalificacionTributaria,
+    MovimientoAuditoria,
+    SesionUsuario,
+    TokenBlacklist,
+    UsuarioMongo,
+    blacklist_token,
+    build_access_payload,
+    is_token_blacklisted,
+)
+
+# ---------------------------------------------------------------------------
+# Helpers JWT y Sesiones
+# ---------------------------------------------------------------------------
+
+ACCESS_TTL_SECONDS = int(os.getenv("JWT_ACCESS_TTL_SECONDS", "900"))
+REFRESH_TTL_SECONDS = int(os.getenv("JWT_REFRESH_TTL_SECONDS", "604800"))
+REFRESH_COOKIE_NAME = "nuam_refresh_token"
 
 
-class EsAdmin(BasePermission):
-    def has_permission(self, request, view):
-        return True
+def _jwt_secret() -> str:
+    return getattr(settings, "JWT_SECRET_KEY", settings.SECRET_KEY)
 
 
-def _extraer_token_crudo(request):
-    auth_header = (request.headers.get("Authorization") or "").strip()
-    if not auth_header:
-        return None
-    partes = auth_header.split(" ", 1)
-    if len(partes) == 2 and partes[0].lower() in ("bearer", "token"):
-        return partes[1].strip() or None
-    return partes[0].strip() or None
+def _sha256(value: str) -> str:
+    return hashlib.sha256(value.encode("utf-8")).hexdigest()
 
 
-def _generar_token_jwt(sub, username, rol):
-    ahora = datetime.datetime.now(datetime.timezone.utc)
-    exp_dt = ahora + datetime.timedelta(minutes=JWT_EXP_MINUTES)
-    payload = {
-        "sub": str(sub),
-        "username": username,
-        "rol": rol,
-        "iat": int(ahora.timestamp()),
-        "exp": int(exp_dt.timestamp()),
+def _build_payload(usuario: UsuarioMongo, token_type: str, ttl_seconds: int, jti: str | None = None) -> dict:
+    now = datetime.datetime.now(datetime.timezone.utc)
+    if token_type == "access" and jti is None:
+        base = build_access_payload(usuario.username, usuario.role, ttl_seconds=ttl_seconds)
+        base["sub"] = str(usuario.id)
+        base["rol"] = usuario.role
+        return base
+
+    return {
+        "sub": str(usuario.id),
+        "username": usuario.username,
+        "role": usuario.role,
+        "rol": usuario.role,
+        "type": token_type,
+        "jti": jti or str(uuid.uuid4()),
+        "iat": int(now.timestamp()),
+        "exp": int((now + datetime.timedelta(seconds=ttl_seconds)).timestamp()),
     }
-    return jwt.encode(payload, settings.SECRET_KEY, algorithm="HS256")
 
 
-def _decodificar_token(request):
-    token = _extraer_token_crudo(request)
-    if not token:
+def encode_jwt(payload: dict) -> str:
+    token = jwt.encode(payload, _jwt_secret(), algorithm="HS256")
+    return token.decode("utf-8") if isinstance(token, bytes) else token
+
+
+def decode_jwt(raw_token: str, verify_exp: bool = True) -> dict:
+    return jwt.decode(
+        raw_token,
+        _jwt_secret(),
+        algorithms=["HS256"],
+        options={"verify_exp": verify_exp},
+    )
+
+
+def _extract_bearer_token(request) -> str | None:
+    auth_header = request.headers.get("Authorization", "")
+    if not auth_header.startswith("Bearer "):
         return None
-    if cache.get(f"{JWT_BLACKLIST_PREFIX}{token}"):
-        return None
+    token = auth_header.split(" ", 1)[1].strip()
+    return token or None
+
+
+def _verificar_password(usuario: UsuarioMongo, raw_password: str) -> bool:
+    stored = usuario.password or ""
+    if stored.startswith(("pbkdf2_", "argon2$", "bcrypt$", "scrypt$")):
+        return check_password(raw_password, stored)
+    return _sha256(raw_password) == stored or raw_password == stored
+
+
+def _registrar_auditoria(usuario_username: str, accion: str, detalle: str, rol: str = "Desconocido") -> None:
     try:
-        return jwt.decode(token, settings.SECRET_KEY, algorithms=["HS256"])
-    except (jwt.ExpiredSignatureError, jwt.InvalidTokenError):
-        return None
-
-
-def _requerir_roles(request, roles_permitidos):
-    token = _extraer_token_crudo(request)
-
-    if not token:
-        if not JWT_ENFORCE_AUTH:
-            usuario, rol = _resolver_actor_headers(request)
-            claims_fallback = {"username": usuario, "rol": rol}
-            rol_norm = rol.strip().lower()
-            permitidos_norm = {str(r).strip().lower() for r in roles_permitidos}
-            if rol_norm not in permitidos_norm:
-                return None, Response(
-                    {"error": "No tienes permisos suficientes para realizar esta acción."},
-                    status=status.HTTP_403_FORBIDDEN,
-                )
-            return claims_fallback, None
-
-        return None, Response(
-            {"error": "Autenticación requerida. Envía un token Bearer válido."},
-            status=status.HTTP_401_UNAUTHORIZED,
-        )
-
-    if cache.get(f"{JWT_BLACKLIST_PREFIX}{token}"):
-        return None, Response(
-            {"error": "El token ha sido revocado. Inicia sesión nuevamente."},
-            status=status.HTTP_401_UNAUTHORIZED,
-        )
-
-    try:
-        claims = jwt.decode(token, settings.SECRET_KEY, algorithms=["HS256"])
-    except jwt.ExpiredSignatureError:
-        return None, Response(
-            {"error": "El token JWT ha expirado."},
-            status=status.HTTP_401_UNAUTHORIZED,
-        )
-    except jwt.InvalidTokenError:
-        return None, Response(
-            {"error": "Token JWT inválido."},
-            status=status.HTTP_401_UNAUTHORIZED,
-        )
-
-    rol_actual = str(claims.get("rol") or "").strip().lower()
-    permitidos_norm = {str(r).strip().lower() for r in roles_permitidos}
-    if rol_actual not in permitidos_norm:
-        return None, Response(
-            {"error": "No tienes permisos suficientes para realizar esta acción."},
-            status=status.HTTP_403_FORBIDDEN,
-        )
-
-    return claims, None
-
-
-def _es_password_hasheada(valor: str) -> bool:
-    if not valor:
-        return False
-    try:
-        identify_hasher(valor)
-        return True
+        MovimientoAuditoria(
+            fecha=timezone.now(),
+            usuario=usuario_username or "anonimo",
+            rol=rol or "Desconocido",
+            accion=accion,
+            detalle=detalle,
+        ).save()
     except Exception:
-        return False
+        pass
 
 
-def _hashear_password(password_plana: str) -> str:
-    if _es_password_hasheada(password_plana):
-        return password_plana
-    return make_password(password_plana)
+def _client_meta(request) -> tuple[str, str]:
+    forwarded = request.META.get("HTTP_X_FORWARDED_FOR", "")
+    ip = forwarded.split(",")[0].strip() if forwarded else request.META.get("REMOTE_ADDR", "")
+    ua = (request.headers.get("User-Agent") or "")[:300]
+    return ip, ua
 
 
-def _verificar_password(password_ingresada: str, password_guardada: str) -> bool:
-    if not password_ingresada or not password_guardada:
-        return False
-    if _es_password_hasheada(password_guardada):
-        return check_password(password_ingresada, password_guardada)
-    # Compatibilidad temporal si quedó alguna clave antigua en texto plano
-    return password_ingresada == password_guardada
+# ---------------------------------------------------------------------------
+# Autenticación DRF con verificación de Blacklist
+# ---------------------------------------------------------------------------
+
+class BlacklistedJWTAuthentication(BaseAuthentication):
+    def authenticate(self, request):
+        raw_token = _extract_bearer_token(request)
+        if not raw_token:
+            return None
+
+        try:
+            payload = decode_jwt(raw_token, verify_exp=True)
+        except jwt.ExpiredSignatureError:
+            raise AuthenticationFailed("Token expirado.")
+        except jwt.InvalidTokenError:
+            raise AuthenticationFailed("Token inválido.")
+
+        if payload.get("type") not in (None, "access"):
+            raise AuthenticationFailed("Tipo de token no válido para este recurso.")
+
+        if is_token_blacklisted(payload, raw_token):
+            raise AuthenticationFailed("Token revocado. Inicie sesión nuevamente.")
+
+        user_id = payload.get("sub")
+        username = payload.get("username")
+        usuario = None
+        try:
+            if user_id:
+                usuario = UsuarioMongo.objects(id=user_id).first()
+            if usuario is None and username:
+                usuario = UsuarioMongo.objects(username=username).first()
+        except Exception:
+            usuario = None
+
+        if usuario is None or not getattr(usuario, "is_active", True):
+            raise AuthenticationFailed("Usuario inactivo o inexistente.")
+
+        request.jwt_payload = payload
+        request.jwt_raw_token = raw_token
+        return (usuario, payload)
 
 
-def _resolver_actor_headers(request):
-    usuario = (
-        request.headers.get("X-User-Name")
-        or request.headers.get("X-Usuario")
-        or (request.data.get("usuario") if isinstance(request.data, dict) else None)
-        or (request.data.get("username") if isinstance(request.data, dict) else None)
-        or "sistema"
-    )
-    rol = (
-        request.headers.get("X-User-Role")
-        or request.headers.get("X-Rol")
-        or (request.data.get("rol") if isinstance(request.data, dict) else None)
-        or (request.data.get("role") if isinstance(request.data, dict) else None)
-        or "Corredor"
-    )
-    return str(usuario).strip() or "sistema", str(rol).strip() or "Corredor"
+def _tiene_rol(request, roles_permitidos: set[str]) -> bool:
+    usuario = getattr(request, "user", None)
+    rol = getattr(usuario, "role", None)
+    return bool(rol and rol in roles_permitidos)
 
 
-def _resolver_actor(request):
-    claims = _decodificar_token(request)
-    if claims:
-        usuario_jwt = str(claims.get("username") or "").strip()
-        rol_jwt = str(claims.get("rol") or "").strip()
-        if usuario_jwt:
-            return usuario_jwt, rol_jwt or "Corredor"
-
-    return _resolver_actor_headers(request)
-
-
-def _registrar_auditoria(request, accion, detalle, usuario_override=None, rol_override=None):
-    usuario, rol = _resolver_actor(request)
-    serializer = SerializerMovimientoAuditoria(
-        data={
-            "usuario": usuario_override or usuario,
-            "rol": rol_override or rol,
-            "accion": accion,
-            "detalle": detalle,
-        }
-    )
-    if serializer.is_valid():
-        serializer.save()
-
-
-def _es_auditor(request):
-    _, rol = _resolver_actor(request)
-    return rol.lower() == "auditor"
-
+# ---------------------------------------------------------------------------
+# Autenticación: Login, Refresh, Logout
+# ---------------------------------------------------------------------------
 
 class LoginApiView(APIView):
     authentication_classes = []
     permission_classes = [AllowAny]
 
     def post(self, request):
-        usuario_ingresado = (
-            request.data.get("username") or request.data.get("usuario") or ""
-        ).strip()
-        contrasena_ingresada = (
-            request.data.get("password") or request.data.get("contraseña") or ""
-        )
+        username = (request.data.get("username") or "").strip()
+        password = request.data.get("password") or ""
 
-        clave_base = usuario_ingresado.lower() if usuario_ingresado else "anonimo"
-        clave_intentos = f"login_intentos:{clave_base}"
-        clave_bloqueo = f"login_bloqueado:{clave_base}"
-
-        if cache.get(clave_bloqueo):
+        if not username or not password:
             return Response(
-                {
-                    "error": "Has superado el máximo de intentos fallidos. Intenta nuevamente en unos minutos.",
-                    "bloqueado": True,
-                },
-                status=status.HTTP_429_TOO_MANY_REQUESTS,
+                {"error": "Debe indicar username y password."},
+                status=status.HTTP_400_BAD_REQUEST,
             )
 
-        admin_user = getattr(settings, "ADMIN_FALLBACK_USERNAME", "admin")
-        admin_pass = getattr(settings, "ADMIN_FALLBACK_PASSWORD", "admin123")
-
-        if usuario_ingresado == admin_user and contrasena_ingresada == admin_pass:
-            cache.delete(clave_intentos)
-            cache.delete(clave_bloqueo)
-            token_jwt = _generar_token_jwt("admin", admin_user, "Administrador")
+        usuario = UsuarioMongo.objects(username=username).first()
+        if usuario is None or not _verificar_password(usuario, password):
+            _registrar_auditoria(username, "LOGIN_FALLIDO", "Credenciales inválidas.")
             return Response(
-                {
-                    "mensaje": "Login exitoso",
-                    "token": token_jwt,
-                    "usuario": admin_user,
-                    "role": "Administrador",
-                    "rol": "Administrador",
-                },
-                status=status.HTTP_200_OK,
+                {"error": "Credenciales inválidas."},
+                status=status.HTTP_401_UNAUTHORIZED,
             )
 
-        user_encontrado = UsuarioMongo.objects(username=usuario_ingresado).first()
-
-        if user_encontrado:
-            if getattr(user_encontrado, "is_active", True) is False:
-                return Response(
-                    {
-                        "error": "Esta cuenta se encuentra desactivada. Contacta al administrador de TI.",
-                        "desactivado": True,
-                    },
-                    status=status.HTTP_403_FORBIDDEN,
-                )
-
-            if _verificar_password(contrasena_ingresada, user_encontrado.password):
-                if not _es_password_hasheada(user_encontrado.password):
-                    user_encontrado.password = _hashear_password(contrasena_ingresada)
-                    user_encontrado.save()
-
-                cache.delete(clave_intentos)
-                cache.delete(clave_bloqueo)
-                token_jwt = _generar_token_jwt(
-                    user_encontrado.id,
-                    user_encontrado.username,
-                    user_encontrado.role,
-                )
-                return Response(
-                    {
-                        "mensaje": "Login exitoso",
-                        "token": token_jwt,
-                        "usuario": user_encontrado.username,
-                        "role": user_encontrado.role,
-                        "rol": user_encontrado.role,
-                    },
-                    status=status.HTTP_200_OK,
-                )
-
-        intentos = cache.get(clave_intentos, 0) + 1
-
-        if intentos >= MAX_INTENTOS:
-            cache.set(clave_bloqueo, True, timeout=TIEMPO_BLOQUEO_SEG)
-            cache.delete(clave_intentos)
+        if not getattr(usuario, "is_active", True):
+            _registrar_auditoria(username, "LOGIN_BLOQUEADO", "Usuario inactivo.", rol=usuario.role)
             return Response(
-                {
-                    "error": f"Demasiados intentos fallidos ({MAX_INTENTOS}). Cuenta bloqueada temporalmente por 5 minutos.",
-                    "bloqueado": True,
-                },
-                status=status.HTTP_429_TOO_MANY_REQUESTS,
+                {"error": "Usuario deshabilitado."},
+                status=status.HTTP_403_FORBIDDEN,
             )
 
-        cache.set(clave_intentos, intentos, timeout=TIEMPO_BLOQUEO_SEG)
-        restantes = MAX_INTENTOS - intentos
+        session_jti = str(uuid.uuid4())
+        access_payload = _build_payload(usuario, "access", ACCESS_TTL_SECONDS)
+        refresh_payload = _build_payload(usuario, "refresh", REFRESH_TTL_SECONDS, jti=session_jti)
 
-        return Response(
+        access_token = encode_jwt(access_payload)
+        refresh_token = encode_jwt(refresh_payload)
+
+        ip, ua = _client_meta(request)
+        expira_en = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=REFRESH_TTL_SECONDS)
+        SesionUsuario(
+            usuario_id=str(usuario.id),
+            username=usuario.username,
+            rol=usuario.role,
+            jti=session_jti,
+            refresh_token_hash=_sha256(refresh_token),
+            user_agent=ua,
+            ip_address=ip,
+            revocada=False,
+            expira_en=expira_en,
+        ).save()
+
+        _registrar_auditoria(usuario.username, "LOGIN_OK", "Inicio de sesión exitoso.", rol=usuario.role)
+
+        response = Response(
             {
-                "error": f"Credenciales inválidas. Te quedan {restantes} intento(s) antes del bloqueo temporal.",
-                "intentos_restantes": restantes,
+                "access_token": access_token,
+                "token": access_token,
+                "token_type": "Bearer",
+                "expires_in": ACCESS_TTL_SECONDS,
+                "usuario": {
+                    "id": str(usuario.id),
+                    "username": usuario.username,
+                    "role": usuario.role,
+                },
             },
-            status=status.HTTP_400_BAD_REQUEST,
+            status=status.HTTP_200_OK,
         )
 
+        response.set_cookie(
+            key=REFRESH_COOKIE_NAME,
+            value=refresh_token,
+            max_age=REFRESH_TTL_SECONDS,
+            httponly=True,
+            secure=not settings.DEBUG,
+            samesite="Lax",
+            path="/",
+        )
+        return response
 
-class RegistrarUsuarioApiView(APIView):
+
+class RefreshTokenApiView(APIView):
     authentication_classes = []
     permission_classes = [AllowAny]
 
-    def get(self, request):
-        _, err_resp = _requerir_roles(request, {"Administrador"})
-        if err_resp:
-            return err_resp
+    def post(self, request):
+        raw_refresh = request.COOKIES.get(REFRESH_COOKIE_NAME) or request.data.get("refresh_token")
+        if not raw_refresh:
+            return Response(
+                {"error": "No se encontró cookie de refresh token."},
+                status=status.HTTP_401_UNAUTHORIZED,
+            )
 
-        usuarios = UsuarioMongo.objects()
-        data = []
-        for u in usuarios:
-            nombre_val = getattr(u, "nombre", "-")
-            data.append({
-                "id": str(u.id),
-                "username": u.username,
-                "nombre": nombre_val,
-                "nombre_completo": nombre_val,
-                "email": getattr(u, "email", "-"),
-                "role": getattr(u, "role", "Administrador"),
-                "rol": getattr(u, "role", "Administrador"),
-                "is_active": getattr(u, "is_active", True),
-                "estado": "Activo" if getattr(u, "is_active", True) else "Desactivado",
-            })
-        return Response(data, status=status.HTTP_200_OK)
+        try:
+            payload = decode_jwt(raw_refresh, verify_exp=True)
+        except jwt.ExpiredSignatureError:
+            return Response({"error": "Refresh token expirado."}, status=status.HTTP_401_UNAUTHORIZED)
+        except jwt.InvalidTokenError:
+            return Response({"error": "Refresh token inválido."}, status=status.HTTP_401_UNAUTHORIZED)
+
+        if payload.get("type") != "refresh":
+            return Response({"error": "Token no corresponde a refresh."}, status=status.HTTP_401_UNAUTHORIZED)
+
+        if is_token_blacklisted(payload, raw_refresh):
+            return Response({"error": "Refresh token revocado."}, status=status.HTTP_401_UNAUTHORIZED)
+
+        jti = payload.get("jti")
+        sesion = SesionUsuario.objects(jti=jti).first() if jti else None
+        if sesion is None or sesion.revocada or sesion.refresh_token_hash != _sha256(raw_refresh):
+            return Response({"error": "Sesión revocada o inválida."}, status=status.HTTP_401_UNAUTHORIZED)
+
+        usuario = UsuarioMongo.objects(id=payload.get("sub")).first()
+        if usuario is None or not getattr(usuario, "is_active", True):
+            return Response({"error": "Usuario no válido."}, status=status.HTTP_401_UNAUTHORIZED)
+
+        # Revocar sesión anterior y blacklist del refresh usado
+        sesion.revocada = True
+        sesion.ultimo_uso_en = timezone.now()
+        sesion.save()
+        blacklist_token(raw_refresh, token_type="refresh", username=usuario.username)
+
+        new_jti = str(uuid.uuid4())
+        new_access_payload = _build_payload(usuario, "access", ACCESS_TTL_SECONDS)
+        new_refresh_payload = _build_payload(usuario, "refresh", REFRESH_TTL_SECONDS, jti=new_jti)
+
+        new_access = encode_jwt(new_access_payload)
+        new_refresh = encode_jwt(new_refresh_payload)
+
+        ip, ua = _client_meta(request)
+        SesionUsuario(
+            usuario_id=str(usuario.id),
+            username=usuario.username,
+            rol=usuario.role,
+            jti=new_jti,
+            refresh_token_hash=_sha256(new_refresh),
+            user_agent=ua,
+            ip_address=ip,
+            revocada=False,
+            expira_en=datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=REFRESH_TTL_SECONDS),
+        ).save()
+
+        response = Response(
+            {
+                "access_token": new_access,
+                "token": new_access,
+                "token_type": "Bearer",
+                "expires_in": ACCESS_TTL_SECONDS,
+            },
+            status=status.HTTP_200_OK,
+        )
+        response.set_cookie(
+            key=REFRESH_COOKIE_NAME,
+            value=new_refresh,
+            max_age=REFRESH_TTL_SECONDS,
+            httponly=True,
+            secure=not settings.DEBUG,
+            samesite="Lax",
+            path="/",
+        )
+        return response
+
+
+class LogoutApiView(APIView):
+    authentication_classes = [BlacklistedJWTAuthentication]
 
     def post(self, request):
-        claims, err_resp = _requerir_roles(request, {"Administrador"})
-        if err_resp:
-            return err_resp
+        username = getattr(request.user, "username", "")
+        rol = getattr(request.user, "role", "Desconocido")
 
-        password_raw = (
-            request.data.get("password") or request.data.get("contraseña") or ""
-        )
+        access_token = getattr(request, "jwt_raw_token", None) or _extract_bearer_token(request)
+        if access_token:
+            blacklist_token(access_token, token_type="access", username=username)
 
-        payload = {
-            "username": request.data.get("username") or request.data.get("usuario") or "",
-            "nombre": (
-                request.data.get("nombre")
-                or request.data.get("nombreCompleto")
-                or request.data.get("nombre_completo")
-                or request.data.get("name")
-                or ""
-            ),
-            "email": request.data.get("email") or request.data.get("correo") or "",
-            "password": _hashear_password(password_raw) if password_raw else "",
-            "role": request.data.get("role") or request.data.get("rol") or "Corredor",
-        }
+        refresh_cookie = request.COOKIES.get(REFRESH_COOKIE_NAME)
+        if refresh_cookie:
+            blacklist_token(refresh_cookie, token_type="refresh", username=username)
+            try:
+                r_payload = decode_jwt(refresh_cookie, verify_exp=False)
+                r_jti = r_payload.get("jti")
+                if r_jti:
+                    SesionUsuario.objects(jti=r_jti).update_one(set__revocada=True)
+            except jwt.InvalidTokenError:
+                pass
 
-        serializer = AdminUserSerializer(data=payload)
-        if not serializer.is_valid():
-            return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+        _registrar_auditoria(username, "LOGOUT", "Sesión cerrada y tokens revocados.", rol=rol)
 
-        nuevo_usuario = serializer.save()
+        response = Response({"mensaje": "Sesión cerrada correctamente."}, status=status.HTTP_200_OK)
+        response.delete_cookie(REFRESH_COOKIE_NAME, path="/")
+        return response
+
+
+# ---------------------------------------------------------------------------
+# Calificaciones Tributarias DJ1948 (Individual + Carga Masiva 207)
+# ---------------------------------------------------------------------------
+
+def _validar_y_construir_calificacion(item: dict):
+    errores = {}
+    ejercicio = item.get("ejercicio")
+    instrumento = (item.get("instrumento") or "").strip()
+    secuencia = item.get("secuencia_evento")
+    factores = item.get("factores")
+
+    if not isinstance(ejercicio, int) or ejercicio < 1900 or ejercicio > 2100:
+        errores["ejercicio"] = "Debe ser un año entero válido."
+    if not instrumento:
+        errores["instrumento"] = "Campo obligatorio."
+    if not isinstance(secuencia, int) or secuencia < 1:
+        errores["secuencia_evento"] = "Debe ser entero positivo."
+    if not isinstance(factores, dict) or not factores:
+        errores["factores"] = "Debe ser un objeto con factores DJ1948."
+    else:
+        factores_limpios = {}
+        for k, v in factores.items():
+            clave = str(k).strip()
+            if not re.fullmatch(r"(?:[89]|1[0-6])", clave):
+                errores["factores"] = f"Factor '{clave}' fuera del rango permitido (8 a 16)."
+                break
+            try:
+                valor = float(v)
+            except (TypeError, ValueError):
+                errores["factores"] = f"Valor inválido para factor '{clave}'."
+                break
+            if valor < 0 or valor > 1:
+                errores["factores"] = f"Factor '{clave}' debe estar entre 0 y 1."
+                break
+            factores_limpios[clave] = valor
+
+    if errores:
+        return None, errores
+
+    doc = CalificacionTributaria(
+        ejercicio=ejercicio,
+        instrumento=instrumento,
+        secuencia_evento=secuencia,
+        fecha_pago=item.get("fecha_pago", ""),
+        descripcion=item.get("descripcion", ""),
+        isfut_isift=item.get("isfut_isift", ""),
+        origen=item.get("origen", ""),
+        factor_actualizacion=item.get("factor_actualizacion", 1.0),
+        fuente_ingreso=item.get("fuente_ingreso", "API REST"),
+        ultima_modificacion=item.get("ultima_modificacion", "Original"),
+        factores=factores_limpios,
+    )
+    return doc, None
+
+
+def _serializar_calificacion(doc: CalificacionTributaria) -> dict:
+    return {
+        "id": str(doc.id),
+        "ejercicio": doc.ejercicio,
+        "instrumento": doc.instrumento,
+        "secuencia_evento": doc.secuencia_evento,
+        "fecha_pago": doc.fecha_pago,
+        "descripcion": doc.descripcion,
+        "isfut_isift": doc.isfut_isift,
+        "origen": doc.origen,
+        "factor_actualizacion": doc.factor_actualizacion,
+        "fuente_ingreso": doc.fuente_ingreso,
+        "ultima_modificacion": doc.ultima_modificacion,
+        "factores": doc.factores,
+    }
+
+
+class CalificacionApiView(APIView):
+    authentication_classes = [BlacklistedJWTAuthentication]
+
+    def get(self, request):
+        if not _tiene_rol(request, {"Administrador", "Operador", "Corredor", "Auditor"}):
+            return Response({"error": "Sin permisos."}, status=status.HTTP_403_FORBIDDEN)
+
+        docs = CalificacionTributaria.objects.order_by("-id")
+        return Response([_serializar_calificacion(d) for d in docs], status=status.HTTP_200_OK)
+
+    def post(self, request):
+        if not _tiene_rol(request, {"Administrador", "Operador", "Corredor"}):
+            return Response({"error": "Sin permisos para crear calificaciones."}, status=status.HTTP_403_FORBIDDEN)
+
+        username = getattr(request.user, "username", "")
+        rol = getattr(request.user, "role", "Desconocido")
+        payload = request.data
+
+        if isinstance(payload, list):
+            guardados = []
+            rechazados = []
+            for idx, item in enumerate(payload):
+                if not isinstance(item, dict):
+                    rechazados.append({"indice": idx, "error": "Elemento debe ser objeto JSON."})
+                    continue
+                doc, errores = _validar_y_construir_calificacion(item)
+                if errores:
+                    rechazados.append({"indice": idx, "errores": errores})
+                    continue
+                try:
+                    doc.save()
+                    guardados.append(_serializar_calificacion(doc))
+                except Exception as exc:
+                    rechazados.append({"indice": idx, "error": str(exc)})
+
+            _registrar_auditoria(
+                username,
+                "CARGA_MASIVA_DJ1948",
+                f"Guardados: {len(guardados)}, Rechazados: {len(rechazados)}",
+                rol=rol,
+            )
+            return Response(
+                {
+                    "guardados_count": len(guardados),
+                    "rechazados_count": len(rechazados),
+                    "guardados": guardados,
+                    "rechazados": rechazados,
+                },
+                status=status.HTTP_207_MULTI_STATUS,
+            )
+
+        if not isinstance(payload, dict):
+            return Response({"error": "Payload JSON inválido."}, status=status.HTTP_400_BAD_REQUEST)
+
+        doc, errores = _validar_y_construir_calificacion(payload)
+        if errores:
+            return Response({"errores": errores}, status=status.HTTP_400_BAD_REQUEST)
+
+        doc.save()
+        _registrar_auditoria(username, "CREAR_DJ1948", f"ID {doc.id} ({doc.instrumento})", rol=rol)
+        return Response(_serializar_calificacion(doc), status=status.HTTP_201_CREATED)
+
+
+class DetalleCalificacionApiView(APIView):
+    authentication_classes = [BlacklistedJWTAuthentication]
+
+    def _get_doc(self, id: str):
+        try:
+            return CalificacionTributaria.objects.get(id=id)
+        except (DoesNotExist, ValidationError):
+            return None
+
+    def get(self, request, id: str):
+        if not _tiene_rol(request, {"Administrador", "Operador", "Corredor", "Auditor"}):
+            return Response({"error": "Sin permisos."}, status=status.HTTP_403_FORBIDDEN)
+        doc = self._get_doc(id)
+        if not doc:
+            return Response({"error": "Calificación no encontrada."}, status=status.HTTP_404_NOT_FOUND)
+        return Response(_serializar_calificacion(doc), status=status.HTTP_200_OK)
+
+    def put(self, request, id: str):
+        return self._actualizar(request, id, parcial=False)
+
+    def patch(self, request, id: str):
+        return self._actualizar(request, id, parcial=True)
+
+    def _actualizar(self, request, id: str, parcial: bool):
+        if not _tiene_rol(request, {"Administrador", "Operador", "Corredor"}):
+            return Response({"error": "Sin permisos."}, status=status.HTTP_403_FORBIDDEN)
+        doc = self._get_doc(id)
+        if not doc:
+            return Response({"error": "Calificación no encontrada."}, status=status.HTTP_404_NOT_FOUND)
+
+        data = request.data if isinstance(request.data, dict) else {}
+        base = _serializar_calificacion(doc) if parcial else {}
+        base.pop("id", None)
+        base.update(data)
+
+        nuevo_doc, errores = _validar_y_construir_calificacion(base)
+        if errores:
+            return Response({"errores": errores}, status=status.HTTP_400_BAD_REQUEST)
+
+        for campo in (
+            "ejercicio",
+            "instrumento",
+            "secuencia_evento",
+            "fecha_pago",
+            "descripcion",
+            "isfut_isift",
+            "origen",
+            "factor_actualizacion",
+            "fuente_ingreso",
+            "ultima_modificacion",
+            "factores",
+        ):
+            setattr(doc, campo, getattr(nuevo_doc, campo))
+        doc.save()
+
         _registrar_auditoria(
-            request,
-            "CREACION_USUARIO",
-            f"Usuario '{nuevo_usuario.username}' creado con rol {nuevo_usuario.role}",
-            usuario_override=claims.get("username"),
-            rol_override=claims.get("rol"),
+            request.user.username,
+            "ACTUALIZAR_DJ1948",
+            f"ID {doc.id}",
+            rol=getattr(request.user, "role", "Desconocido"),
         )
+        return Response(_serializar_calificacion(doc), status=status.HTTP_200_OK)
 
-        return Response(
+    def delete(self, request, id: str):
+        if not _tiene_rol(request, {"Administrador"}):
+            return Response({"error": "Solo Administrador puede eliminar."}, status=status.HTTP_403_FORBIDDEN)
+        doc = self._get_doc(id)
+        if not doc:
+            return Response({"error": "Calificación no encontrada."}, status=status.HTTP_404_NOT_FOUND)
+        doc.delete()
+        _registrar_auditoria(
+            request.user.username,
+            "ELIMINAR_DJ1948",
+            f"ID {id}",
+            rol=getattr(request.user, "role", "Desconocido"),
+        )
+        return Response({"mensaje": "Eliminada correctamente."}, status=status.HTTP_200_OK)
+
+
+# ---------------------------------------------------------------------------
+# Usuarios (RBAC Administrador)
+# ---------------------------------------------------------------------------
+
+class RegistrarUsuarioApiView(APIView):
+    authentication_classes = [BlacklistedJWTAuthentication]
+
+    def get(self, request):
+        if not _tiene_rol(request, {"Administrador"}):
+            return Response({"error": "Solo Administrador."}, status=status.HTTP_403_FORBIDDEN)
+
+        usuarios = [
             {
-                "id": str(nuevo_usuario.id),
-                "mensaje": "¡Usuario creado con éxito en MongoDB!",
-                "usuario": nuevo_usuario.username,
-                "nombre": nuevo_usuario.nombre,
-                "email": nuevo_usuario.email,
-                "rol": nuevo_usuario.role,
-                "is_active": nuevo_usuario.is_active,
-            },
+                "id": str(u.id),
+                "username": u.username,
+                "nombre": u.nombre,
+                "email": u.email,
+                "role": u.role,
+                "is_active": u.is_active,
+            }
+            for u in UsuarioMongo.objects.all()
+        ]
+        return Response(usuarios, status=status.HTTP_200_OK)
+
+    def post(self, request):
+        if not _tiene_rol(request, {"Administrador"}):
+            return Response({"error": "Solo Administrador."}, status=status.HTTP_403_FORBIDDEN)
+
+        username = (request.data.get("username") or "").strip()
+        password = request.data.get("password") or ""
+        role = (request.data.get("role") or "Corredor").strip()
+
+        if not username or not password:
+            return Response({"error": "username y password requeridos."}, status=status.HTTP_400_BAD_REQUEST)
+        if UsuarioMongo.objects(username=username).first():
+            return Response({"error": "Usuario ya existe."}, status=status.HTTP_409_CONFLICT)
+
+        usuario = UsuarioMongo(
+            username=username,
+            nombre=(request.data.get("nombre") or "").strip(),
+            email=(request.data.get("email") or "").strip(),
+            password=make_password(password),
+            role=role,
+            is_active=True,
+        )
+        usuario.save()
+        _registrar_auditoria(
+            request.user.username,
+            "CREAR_USUARIO",
+            f"Usuario {username} ({role})",
+            rol=getattr(request.user, "role", "Desconocido"),
+        )
+        return Response(
+            {"id": str(usuario.id), "username": usuario.username, "role": usuario.role},
             status=status.HTTP_201_CREATED,
         )
 
 
-class LogoutApiView(APIView):
-    authentication_classes = []
-    permission_classes = [AllowAny]
+class AdminUserDetailView(APIView):
+    authentication_classes = [BlacklistedJWTAuthentication]
 
-    def post(self, request):
-        token = _extraer_token_crudo(request)
-        if token:
-            try:
-                claims = jwt.decode(
-                    token,
-                    settings.SECRET_KEY,
-                    algorithms=["HS256"],
-                    options={"verify_exp": False},
-                )
-                exp_ts = claims.get("exp")
-                ahora_ts = int(datetime.datetime.now(datetime.timezone.utc).timestamp())
-                ttl = max(int(exp_ts) - ahora_ts, 1) if exp_ts else JWT_EXP_MINUTES * 60
-                cache.set(f"{JWT_BLACKLIST_PREFIX}{token}", True, timeout=ttl)
-            except jwt.InvalidTokenError:
-                pass
-
+    def get(self, request, id: str):
+        if not _tiene_rol(request, {"Administrador"}):
+            return Response({"error": "Solo Administrador."}, status=status.HTTP_403_FORBIDDEN)
+        try:
+            u = UsuarioMongo.objects.get(id=id)
+        except (DoesNotExist, ValidationError):
+            return Response({"error": "Usuario no encontrado."}, status=status.HTTP_404_NOT_FOUND)
         return Response(
-            {"mensaje": "Sesión cerrada exitosamente."},
+            {"id": str(u.id), "username": u.username, "role": u.role, "is_active": u.is_active},
             status=status.HTTP_200_OK,
         )
 
-
-class AdminUserDetailView(APIView):
-    authentication_classes = []
-    permission_classes = [AllowAny]
-
-    def put(self, request, pk):
-        claims, err_resp = _requerir_roles(request, {"Administrador"})
-        if err_resp:
-            return err_resp
-
+    def patch(self, request, id: str):
+        if not _tiene_rol(request, {"Administrador"}):
+            return Response({"error": "Solo Administrador."}, status=status.HTTP_403_FORBIDDEN)
         try:
-            usuario = UsuarioMongo.objects(username=pk).first()
-            if not usuario:
-                usuario = UsuarioMongo.objects(id=pk).first()
+            u = UsuarioMongo.objects.get(id=id)
+        except (DoesNotExist, ValidationError):
+            return Response({"error": "Usuario no encontrado."}, status=status.HTTP_404_NOT_FOUND)
 
-            if not usuario:
-                raise NotFound("Usuario no encontrado")
+        if "role" in request.data:
+            u.role = request.data["role"]
+        if "is_active" in request.data:
+            u.is_active = bool(request.data["is_active"])
+        u.save()
+        _registrar_auditoria(
+            request.user.username,
+            "ACTUALIZAR_USUARIO",
+            f"ID {id}",
+            rol=getattr(request.user, "role", "Desconocido"),
+        )
+        return Response(
+            {"id": str(u.id), "username": u.username, "role": u.role, "is_active": u.is_active},
+            status=status.HTTP_200_OK,
+        )
 
-            if "is_active" in request.data:
-                usuario.is_active = request.data.get("is_active")
-            if "nombre" in request.data:
-                usuario.nombre = request.data.get("nombre")
-            if "email" in request.data:
-                usuario.email = request.data.get("email")
-            if "rol" in request.data or "role" in request.data:
-                usuario.role = request.data.get("rol") or request.data.get("role")
-
-            nuevo_password = (
-                request.data.get("password") or request.data.get("contraseña")
-            )
-            if nuevo_password:
-                usuario.password = _hashear_password(nuevo_password)
-
-            usuario.save()
-            _registrar_auditoria(
-                request,
-                "MODIFICACION_USUARIO",
-                f"Usuario '{usuario.username}' actualizado (rol: {usuario.role}, activo: {usuario.is_active})",
-                usuario_override=claims.get("username"),
-                rol_override=claims.get("rol"),
-            )
-
-            return Response({
-                "mensaje": "Usuario modificado",
-                "data": {
-                    "id": str(usuario.id),
-                    "username": usuario.username,
-                    "nombre": getattr(usuario, "nombre", "-"),
-                    "email": getattr(usuario, "email", "-"),
-                    "rol": getattr(usuario, "role", "Corredor"),
-                    "is_active": getattr(usuario, "is_active", True),
-                },
-            }, status=status.HTTP_200_OK)
-        except NotFound:
-            raise
-        except Exception:
-            raise NotFound("Usuario no encontrado o error en la actualización")
-
-    def patch(self, request, pk):
-        return self.put(request, pk)
-
-    def delete(self, request, pk):
-        claims, err_resp = _requerir_roles(request, {"Administrador"})
-        if err_resp:
-            return err_resp
-
+    def delete(self, request, id: str):
+        if not _tiene_rol(request, {"Administrador"}):
+            return Response({"error": "Solo Administrador."}, status=status.HTTP_403_FORBIDDEN)
         try:
-            usuario = UsuarioMongo.objects(username=pk).first() or UsuarioMongo.objects(id=pk).first()
-            if not usuario:
-                raise NotFound("Usuario no encontrado")
-            username_eliminado = usuario.username
-            usuario.delete()
-            _registrar_auditoria(
-                request,
-                "ELIMINACION_USUARIO",
-                f"Usuario '{username_eliminado}' eliminado",
-                usuario_override=claims.get("username"),
-                rol_override=claims.get("rol"),
-            )
-            return Response({"mensaje": "Usuario eliminado"}, status=status.HTTP_200_OK)
-        except NotFound:
-            raise
-        except Exception:
-            raise NotFound("Usuario no encontrado")
+            u = UsuarioMongo.objects.get(id=id)
+        except (DoesNotExist, ValidationError):
+            return Response({"error": "Usuario no encontrado."}, status=status.HTTP_404_NOT_FOUND)
+        u.delete()
+        _registrar_auditoria(
+            request.user.username,
+            "ELIMINAR_USUARIO",
+            f"ID {id}",
+            rol=getattr(request.user, "role", "Desconocido"),
+        )
+        return Response({"mensaje": "Usuario eliminado."}, status=status.HTTP_200_OK)
 
 
-class CalificacionApiView(APIView):
-    authentication_classes = []
-    permission_classes = [AllowAny]
-
-    def get(self, request):
-        _, err_resp = _requerir_roles(request, {"Corredor", "Auditor", "Administrador"})
-        if err_resp:
-            return err_resp
-
-        try:
-            registros = CalificacionTributaria.objects.all()
-            data = []
-            for r in registros:
-                data.append({
-                    "id": str(r.id),
-                    "ejercicio": getattr(r, "ejercicio", 2026),
-                    "instrumento": getattr(r, "instrumento", "-"),
-                    "fecha_pago": getattr(r, "fecha_pago", "-"),
-                    "descripcion": getattr(r, "descripcion", "-"),
-                    "secuencia_evento": getattr(r, "secuencia_evento", 1),
-                    "isfut_isift": getattr(r, "isfut_isift", "-"),
-                    "origen": getattr(r, "origen", "Carga"),
-                    "factor_actualizacion": getattr(r, "factor_actualizacion", 1.0),
-                    "fuente_ingreso": getattr(r, "fuente_ingreso", "Carga Masiva CSV"),
-                    "ultima_modificacion": getattr(r, "ultima_modificacion", "Original"),
-                    "factores": getattr(r, "factores", {})
-                })
-            return Response(data, status=status.HTTP_200_OK)
-        except Exception as e:
-            return Response({"error": str(e)}, status=status.HTTP_400_BAD_REQUEST)
-
-    def post(self, request):
-        claims, err_resp = _requerir_roles(request, {"Corredor"})
-        if err_resp:
-            return err_resp
-
-        datos = request.data
-        is_many = isinstance(datos, list)
-
-        if is_many:
-            guardados = []
-            rechazados = []
-
-            for idx, fila in enumerate(datos):
-                row_serializer = SerializerCalificacion(data=fila)
-                if row_serializer.is_valid():
-                    obj = row_serializer.save()
-                    guardados.append(str(getattr(obj, "id", idx)))
-                else:
-                    rechazados.append({
-                        "fila": idx + 1,
-                        "errores": row_serializer.errors,
-                    })
-
-            _registrar_auditoria(
-                request,
-                "CARGA_MASIVA_CSV",
-                f"Carga masiva: {len(guardados)} guardados, {len(rechazados)} rechazados de {len(datos)} filas.",
-                usuario_override=claims.get("username"),
-                rol_override=claims.get("rol"),
-            )
-
-            if rechazados and guardados:
-                return Response(
-                    {
-                        "mensaje": "Carga masiva procesada con errores parciales.",
-                        "guardados_count": len(guardados),
-                        "rechazados_count": len(rechazados),
-                        "rechazados": rechazados,
-                    },
-                    status=status.HTTP_207_MULTI_STATUS,
-                )
-
-            if rechazados and not guardados:
-                return Response(
-                    {
-                        "mensaje": "Ningún registro del lote fue válido.",
-                        "guardados_count": 0,
-                        "rechazados_count": len(rechazados),
-                        "rechazados": rechazados,
-                    },
-                    status=status.HTTP_400_BAD_REQUEST,
-                )
-
-            return Response(
-                {
-                    "mensaje": "¡Guardado con éxito!",
-                    "guardados_count": len(guardados),
-                    "rechazados_count": 0,
-                },
-                status=status.HTTP_201_CREATED,
-            )
-
-        serializer = SerializerCalificacion(data=datos)
-        if serializer.is_valid():
-            guardado = serializer.save()
-            inst = getattr(guardado, "instrumento", datos.get("instrumento", "-"))
-            ejer = getattr(guardado, "ejercicio", datos.get("ejercicio", "-"))
-            sec = getattr(guardado, "secuencia_evento", datos.get("secuencia_evento", "-"))
-            _registrar_auditoria(
-                request,
-                "CREACION_MANUAL",
-                f"Instrumento {inst} | Ejercicio {ejer} | Sec. {sec}",
-                usuario_override=claims.get("username"),
-                rol_override=claims.get("rol"),
-            )
-            return Response({"mensaje": "¡Guardado con éxito!"}, status=status.HTTP_201_CREATED)
-
-        print("❌ ERROR 400 DETALLADO EN EL SERIALIZADOR:", serializer.errors)
-        return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
-
-
-class DetalleCalificacionApiView(APIView):
-    authentication_classes = []
-    permission_classes = [AllowAny]
-
-    def get(self, request, id):
-        _, err_resp = _requerir_roles(request, {"Corredor", "Auditor", "Administrador"})
-        if err_resp:
-            return err_resp
-
-        try:
-            registro = CalificacionTributaria.objects.get(id=id)
-            serializer = SerializerCalificacion(registro)
-            return Response(serializer.data, status=status.HTTP_200_OK)
-        except CalificacionTributaria.DoesNotExist:
-            raise NotFound("No se encontró el registro con el ID proporcionado.")
-
-    def put(self, request, id):
-        claims, err_resp = _requerir_roles(request, {"Corredor"})
-        if err_resp:
-            return err_resp
-
-        try:
-            registro = CalificacionTributaria.objects.get(id=id)
-            serializer = SerializerCalificacion(registro, data=request.data, partial=True)
-
-            if serializer.is_valid():
-                actualizado = serializer.save()
-                _registrar_auditoria(
-                    request,
-                    "MODIFICACION_CALIFICACION",
-                    f"Modificado instrumento {actualizado.instrumento} (Ejercicio {actualizado.ejercicio}, Seq. {actualizado.secuencia_evento})",
-                    usuario_override=claims.get("username"),
-                    rol_override=claims.get("rol"),
-                )
-                return Response({
-                    "mensaje": "Calificación tributaria modificada",
-                    "data": serializer.data,
-                }, status=status.HTTP_200_OK)
-
-            return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
-        except CalificacionTributaria.DoesNotExist:
-            raise NotFound("No se encontró el registro con el ID proporcionado")
-
-    def patch(self, request, id):
-        return self.put(request, id)
-
-    def delete(self, request, id):
-        claims, err_resp = _requerir_roles(request, {"Corredor"})
-        if err_resp:
-            return err_resp
-
-        try:
-            registro = CalificacionTributaria.objects.get(id=id)
-            detalle_Elim = f"Eliminado instrumento {registro.instrumento} (Ejercicio {registro.ejercicio}, Seq. {registro.secuencia_evento})"
-            registro.delete()
-            _registrar_auditoria(
-                request,
-                "ELIMINACION_CALIFICACION",
-                detalle_Elim,
-                usuario_override=claims.get("username"),
-                rol_override=claims.get("rol"),
-            )
-            return Response({
-                "mensaje": "Calificación tributaria eliminada correctamente",
-            }, status=status.HTTP_200_OK)
-        except CalificacionTributaria.DoesNotExist:
-            raise NotFound("No se encontró el registro con el ID proporcionado")
-
+# ---------------------------------------------------------------------------
+# Auditoría
+# ---------------------------------------------------------------------------
 
 class BitacoraAuditoriaView(APIView):
-    authentication_classes = []
-    permission_classes = [AllowAny]
+    authentication_classes = [BlacklistedJWTAuthentication]
 
     def get(self, request):
-        _, err_resp = _requerir_roles(request, {"Auditor", "Administrador"})
-        if err_resp:
-            return err_resp
+        if not _tiene_rol(request, {"Administrador", "Auditor"}):
+            return Response({"error": "Sin permisos."}, status=status.HTTP_403_FORBIDDEN)
 
-        movimientos = MovimientoAuditoria.objects.order_by("-fecha")[:100]
-        serializer = SerializerMovimientoAuditoria(movimientos, many=True)
-        return Response(serializer.data, status=status.HTTP_200_OK)
+        registros = [
+            {
+                "id": str(a.id),
+                "usuario": a.usuario,
+                "rol": a.rol,
+                "accion": a.accion,
+                "detalle": a.detalle,
+                "fecha": a.fecha.isoformat() if getattr(a, "fecha", None) else None,
+            }
+            for a in MovimientoAuditoria.objects.order_by("-fecha")[:200]
+        ]
+        return Response(registros, status=status.HTTP_200_OK)
