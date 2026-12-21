@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import {
   getUsuariosApi,
   createUsuarioApi,
@@ -6,15 +6,15 @@ import {
   deleteUsuarioApi,
 } from '../services/api';
 
-export default function AdminDashboard({ onLogout }) {
+export default function AdminDashboard({ currentUser, onLogout }) {
   const [activeTab, setActiveTab] = useState('usuarios');
 
   const [usuarios, setUsuarios] = useState([]);
-  const [bitacoraAdmin, setBitacoraAdmin] = useState([
+  const [bitacoraAdmin, setBitacoraAdmin] = useState(() => [
     {
       idLog: 'LOG-9001',
       fechaHora: new Date().toLocaleString('es-CL'),
-      usuarioNombre: 'Administrador TI',
+      usuarioNombre: currentUser?.nombre || currentUser?.usuario || 'Administrador TI',
       accion: 'INICIO DE SESIÓN TI',
       valorAntiguo: 'N/A',
       valorNuevo: 'Acceso autorizado a Consola de Administración',
@@ -39,19 +39,25 @@ export default function AdminDashboard({ onLogout }) {
     { id: 10, codigo: 'Col 10', nombre: 'RENTAS EXENTAS DE IGC' },
   ]);
 
-  // Cargar usuarios reales desde MongoDB/Django al montar el componente
-  useEffect(() => {
-    cargarUsuarios();
-  }, []);
+  const actorAdmin = currentUser?.nombre || currentUser?.usuario || 'Administrador TI';
 
-  const cargarUsuarios = async () => {
+  const cargarUsuarios = useCallback(async () => {
     try {
       const data = await getUsuariosApi();
       setUsuarios(Array.isArray(data) ? data : []);
     } catch (error) {
+      if (error?.status === 401) {
+        alert('Tu sesión venció o fue revocada. Inicia sesión nuevamente.');
+        onLogout?.();
+        return;
+      }
       console.error('Error al cargar usuarios desde Django:', error);
     }
-  };
+  }, [onLogout]);
+
+  useEffect(() => {
+    cargarUsuarios();
+  }, [cargarUsuarios]);
 
   const handleInputChange = (campo, valor) => {
     setFormData((prev) => ({ ...prev, [campo]: valor }));
@@ -69,22 +75,18 @@ export default function AdminDashboard({ onLogout }) {
     setMensajeExito('');
 
     try {
-      // Petición real al backend para crear el usuario en MongoDB
       const nuevoUsuario = await createUsuarioApi(formData);
-
-      setUsuarios([nuevoUsuario, ...usuarios]);
 
       const nuevoLog = {
         idLog: `LOG-${Math.floor(Math.random() * 89999 + 10000)}`,
         fechaHora: new Date().toLocaleString('es-CL'),
-        usuarioNombre: 'Administrador TI',
+        usuarioNombre: actorAdmin,
         accion: 'CREACIÓN DE CUENTA RBAC',
         valorAntiguo: 'N/A',
-        valorNuevo: `Creación exitosa de ${nuevoUsuario.username || formData.username} [Rol: ${formData.rol}] en MongoDB`,
+        valorNuevo: `Creación exitosa de ${nuevoUsuario?.username || formData.username} [Rol: ${formData.rol}] en MongoDB`,
       };
-      setBitacoraAdmin([nuevoLog, ...bitacoraAdmin]);
+      setBitacoraAdmin((prev) => [nuevoLog, ...prev]);
 
-      // Limpiar formulario
       setFormData({
         username: '',
         nombre: '',
@@ -93,9 +95,15 @@ export default function AdminDashboard({ onLogout }) {
         rol: 'Corredor',
       });
       setMensajeExito('Usuario creado y guardado exitosamente en MongoDB.');
-      cargarUsuarios();
+      await cargarUsuarios();
     } catch (error) {
-      const rawErrors = error?.fieldErrors || error?.response?.data;
+      if (error?.status === 401) {
+        alert('Tu sesión venció o fue revocada. Inicia sesión nuevamente.');
+        onLogout?.();
+        return;
+      }
+
+      const rawErrors = error?.fieldErrors || error?.data || error?.response?.data;
 
       if (rawErrors && typeof rawErrors === 'object') {
         const mapeados = {};
@@ -107,6 +115,7 @@ export default function AdminDashboard({ onLogout }) {
       } else {
         setFieldErrors({
           general:
+            error?.message ||
             'Error al crear el usuario en el servidor. Verifique la conexión o los datos.',
         });
       }
@@ -118,20 +127,25 @@ export default function AdminDashboard({ onLogout }) {
       const nuevoEstado = !estadoActual;
       await updateUsuarioApi(id, { is_active: nuevoEstado });
 
-      setBitacoraAdmin([
+      setBitacoraAdmin((prev) => [
         {
           idLog: `LOG-${Math.floor(Math.random() * 89999 + 10000)}`,
           fechaHora: new Date().toLocaleString('es-CL'),
-          usuarioNombre: 'Administrador TI',
+          usuarioNombre: actorAdmin,
           accion: 'CAMBIO DE ESTADO',
           valorAntiguo: `Estado previo: ${estadoActual ? 'Activo' : 'Inactivo'}`,
           valorNuevo: `Nuevo estado ID ${id}: ${nuevoEstado ? 'Activo' : 'Inactivo'}`,
         },
-        ...bitacoraAdmin,
+        ...prev,
       ]);
 
-      cargarUsuarios();
+      await cargarUsuarios();
     } catch (error) {
+      if (error?.status === 401) {
+        alert('Tu sesión venció o fue revocada. Inicia sesión nuevamente.');
+        onLogout?.();
+        return;
+      }
       alert('Error al actualizar el estado del usuario.');
     }
   };
@@ -160,23 +174,28 @@ export default function AdminDashboard({ onLogout }) {
         prev.filter((u) => (u.username || u.id) !== identificador)
       );
 
-      setBitacoraAdmin([
+      setBitacoraAdmin((prev) => [
         {
           idLog: `LOG-${Math.floor(Math.random() * 89999 + 10000)}`,
           fechaHora: new Date().toLocaleString('es-CL'),
-          usuarioNombre: 'Administrador TI',
+          usuarioNombre: actorAdmin,
           accion: 'ELIMINACIÓN DE CUENTA RBAC',
           valorAntiguo: `Usuario: ${usuarioItem?.username || identificador} [Rol: ${usuarioItem?.rol || usuarioItem?.role || 'Corredor'}]`,
           valorNuevo: 'Eliminado de MongoDB',
         },
-        ...bitacoraAdmin,
+        ...prev,
       ]);
 
       setMensajeExito(
         `Usuario "${usuarioItem?.username || identificador}" eliminado correctamente.`
       );
-      cargarUsuarios();
+      await cargarUsuarios();
     } catch (error) {
+      if (error?.status === 401) {
+        alert('Tu sesión venció o fue revocada. Inicia sesión nuevamente.');
+        onLogout?.();
+        return;
+      }
       alert(
         error?.data?.error ||
           error?.message ||
@@ -221,6 +240,7 @@ export default function AdminDashboard({ onLogout }) {
             <ul className="nav nav-tabs card-header-tabs">
               <li className="nav-item">
                 <button
+                  type="button"
                   className={`nav-link py-3 px-4 fw-bold ${
                     activeTab === 'usuarios'
                       ? 'active text-naranja border-bottom border-naranja border-3'
@@ -233,6 +253,7 @@ export default function AdminDashboard({ onLogout }) {
               </li>
               <li className="nav-item">
                 <button
+                  type="button"
                   className={`nav-link py-3 px-4 fw-bold ${
                     activeTab === 'auditoria'
                       ? 'active text-naranja border-bottom border-naranja border-3'
@@ -245,6 +266,7 @@ export default function AdminDashboard({ onLogout }) {
               </li>
               <li className="nav-item">
                 <button
+                  type="button"
                   className={`nav-link py-3 px-4 fw-bold ${
                     activeTab === 'homologacion'
                       ? 'active text-naranja border-bottom border-naranja border-3'
@@ -303,9 +325,7 @@ export default function AdminDashboard({ onLogout }) {
                               <td>
                                 <span
                                   className={`badge ${
-                                    u.is_active !== false
-                                      ? 'bg-success'
-                                      : 'bg-danger'
+                                    u.is_active !== false ? 'bg-success' : 'bg-danger'
                                   }`}
                                 >
                                   {u.is_active !== false ? 'Activo' : 'Desactivado'}
@@ -329,9 +349,7 @@ export default function AdminDashboard({ onLogout }) {
                                     }`}
                                     style={{ fontSize: '11px' }}
                                   >
-                                    {u.is_active !== false
-                                      ? 'Desactivar'
-                                      : 'Activar'}
+                                    {u.is_active !== false ? 'Desactivar' : 'Activar'}
                                   </button>
                                   <button
                                     type="button"
@@ -389,9 +407,7 @@ export default function AdminDashboard({ onLogout }) {
                             fieldErrors.username ? 'is-invalid' : ''
                           }`}
                           value={formData.username}
-                          onChange={(e) =>
-                            handleInputChange('username', e.target.value)
-                          }
+                          onChange={(e) => handleInputChange('username', e.target.value)}
                           placeholder="Ej. cmendoza"
                         />
                         {fieldErrors.username && (
@@ -411,9 +427,7 @@ export default function AdminDashboard({ onLogout }) {
                             fieldErrors.nombre ? 'is-invalid' : ''
                           }`}
                           value={formData.nombre}
-                          onChange={(e) =>
-                            handleInputChange('nombre', e.target.value)
-                          }
+                          onChange={(e) => handleInputChange('nombre', e.target.value)}
                           placeholder="Ej. Carlos Mendoza"
                         />
                         {fieldErrors.nombre && (
@@ -433,9 +447,7 @@ export default function AdminDashboard({ onLogout }) {
                             fieldErrors.email ? 'is-invalid' : ''
                           }`}
                           value={formData.email}
-                          onChange={(e) =>
-                            handleInputChange('email', e.target.value)
-                          }
+                          onChange={(e) => handleInputChange('email', e.target.value)}
                           placeholder="Ej. cmendoza@nuam.cl"
                         />
                         {fieldErrors.email && (
@@ -455,9 +467,7 @@ export default function AdminDashboard({ onLogout }) {
                             fieldErrors.password ? 'is-invalid' : ''
                           }`}
                           value={formData.password}
-                          onChange={(e) =>
-                            handleInputChange('password', e.target.value)
-                          }
+                          onChange={(e) => handleInputChange('password', e.target.value)}
                           placeholder="••••••••"
                         />
                         {fieldErrors.password && (
@@ -476,15 +486,11 @@ export default function AdminDashboard({ onLogout }) {
                             fieldErrors.rol ? 'is-invalid' : ''
                           }`}
                           value={formData.rol}
-                          onChange={(e) =>
-                            handleInputChange('rol', e.target.value)
-                          }
+                          onChange={(e) => handleInputChange('rol', e.target.value)}
                         >
                           <option value="Corredor">Corredor de Bolsa</option>
                           <option value="Auditor">Auditor de Compliance</option>
-                          <option value="Administrador">
-                            Administrador de TI
-                          </option>
+                          <option value="Administrador">Administrador de TI</option>
                         </select>
                         {fieldErrors.rol && (
                           <div className="invalid-feedback d-block">
@@ -574,6 +580,7 @@ export default function AdminDashboard({ onLogout }) {
                 </div>
                 <div className="mt-4 text-end">
                   <button
+                    type="button"
                     className="btn btn-naranja btn-sm px-4 fw-bold"
                     onClick={() =>
                       alert('Plantilla tributaria del SII actualizada correctamente.')
